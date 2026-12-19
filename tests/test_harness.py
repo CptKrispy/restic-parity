@@ -4,7 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harness import HASHED_FOLDERS, TestRepo, corrupt, make_sample_data, marked_folder, sha256_of
+import shutil
+
+from harness import (HASHED_FOLDERS, TestRepo, compare_trees, corrupt, make_sample_data,
+                     marked_folder, sha256_of)
 
 
 class TestWithRepo(unittest.TestCase):
@@ -85,6 +88,31 @@ class TestCorruptHelper(unittest.TestCase):
                 corrupt(victim)
             self.assertEqual(victim.read_bytes(), b"\x00" * 1024)
 
+
+
+class TestCompareTrees(unittest.TestCase):
+    """compare_trees only ever says "identical" in the end-to-end test, so
+    prove here that it notices each kind of difference."""
+
+    def test_finds_every_kind_of_difference(self):
+        with marked_folder() as root:
+            left = root / "left"
+            make_sample_data(left, seed=1)
+            right = root / "right"
+            shutil.copytree(left, right)
+            self.assertEqual(compare_trees(left, right), [])
+
+            corrupt(right / "notes.txt", n_bytes=1, seed=1)
+            (right / "duplicate.bin").unlink()
+            (right / "extra.txt").write_text("not in the original")
+            shutil.rmtree(right / "dir2")
+            (right / "dir2").write_text("a file where a folder was")
+
+            problems = compare_trees(left, right)
+            self.assertIn("content differs: notes.txt", problems)
+            self.assertIn(f"only in {left}: duplicate.bin", problems)
+            self.assertIn(f"only in {right}: extra.txt", problems)
+            self.assertIn("file vs folder: dir2", problems)
 
 if __name__ == "__main__":
     unittest.main()

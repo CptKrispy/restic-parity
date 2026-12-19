@@ -217,3 +217,21 @@ def repo_fingerprint(root, skip=()):
 def parity_files(test_repo):
     return sorted(p.relative_to(test_repo.parity).as_posix()
                   for p in (test_repo.parity / "par2").rglob("*.par2"))
+
+
+def compare_trees(left, right):
+    """Differences between two folder trees, as a list of strings (empty
+    means identical): paths only on one side, file-vs-folder mismatches,
+    and files whose SHA-256 differs."""
+    left, right = Path(left), Path(right)
+    left_paths = {p.relative_to(left).as_posix(): p for p in left.rglob("*")}
+    right_paths = {p.relative_to(right).as_posix(): p for p in right.rglob("*")}
+    problems = [f"only in {left}: {rel}" for rel in sorted(left_paths.keys() - right_paths.keys())]
+    problems += [f"only in {right}: {rel}" for rel in sorted(right_paths.keys() - left_paths.keys())]
+    for rel in sorted(left_paths.keys() & right_paths.keys()):
+        a, b = left_paths[rel], right_paths[rel]
+        if a.is_dir() != b.is_dir():
+            problems.append(f"file vs folder: {rel}")
+        elif a.is_file() and sha256_of(a) != sha256_of(b):
+            problems.append(f"content differs: {rel}")
+    return problems

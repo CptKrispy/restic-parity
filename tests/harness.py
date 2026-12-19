@@ -16,6 +16,7 @@ import tempfile
 from pathlib import Path
 
 from restic_parity import cli
+from restic_parity.manifest import Manifest
 from restic_parity.repo import HASHED_FOLDERS, sha256_of  # noqa: F401 (re-exported for tests)
 
 # A file with this name marks a folder as "made by the test harness".
@@ -62,14 +63,32 @@ class TestRepo:
     # Tell unittest's discovery this is a helper, not a test case.
     __test__ = False
 
-    def __init__(self):
+    def __init__(self, _copy_of=None):
         self.root = Path(tempfile.mkdtemp(prefix="restic-parity-test-"))
-        (self.root / MARKER_NAME).write_text("created by the restic-parity test harness\n")
         self.repo = self.root / "repo"
         self.parity = self.root / "parity"   # outside the repo, created by init
         self.source = self.root / "source"
-        self.source.mkdir()
-        self.restic("init")
+        if _copy_of is None:
+            (self.root / MARKER_NAME).write_text("created by the restic-parity test harness\n")
+            self.source.mkdir()
+            self.restic("init")
+        else:
+            # Copy the marker, source, repo and parity folder as they are.
+            shutil.copytree(_copy_of.root, self.root, dirs_exist_ok=True)
+
+    def clone(self):
+        """An independent copy of this repo (and its parity folder, if any)
+        in a new marked temp folder: milliseconds instead of a restic init
+        plus backup. Tests that damage things each work on their own clone."""
+        copy = TestRepo(_copy_of=self)
+        manifest_path = copy.parity / "manifest.db"
+        if manifest_path.is_file():
+            # The manifest stores the repo's absolute path, which still points
+            # at the template. Point it at the copy instead (test-only tweak).
+            manifest = Manifest(manifest_path)
+            manifest.set_setting("repo_path", copy.repo.resolve())
+            manifest.close()
+        return copy
 
     def __enter__(self):
         return self

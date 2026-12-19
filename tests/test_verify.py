@@ -7,16 +7,25 @@ from harness import TestRepo, corrupt, make_sample_data, repo_fingerprint, run_c
 
 
 class VerifyTestCase(unittest.TestCase):
-    """Each test gets a fresh repo, backed up and synced: a clean baseline."""
+    """Each test gets its own clone of one backed-up and synced template:
+    a clean baseline, built once per class."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.template = TestRepo()
+        make_sample_data(cls.template.source)
+        cls.template.backup()
+        run_cli("init", "--repo", cls.template.repo, "--parity", cls.template.parity)
+        code, _, err = run_cli("sync", "--parity", cls.template.parity)
+        assert code == 0, err
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.template.cleanup()
 
     def setUp(self):
-        self.repo = TestRepo()
+        self.repo = self.template.clone()
         self.addCleanup(self.repo.cleanup)
-        make_sample_data(self.repo.source)
-        self.repo.backup()
-        run_cli("init", "--repo", self.repo.repo, "--parity", self.repo.parity)
-        code, out, err = run_cli("sync", "--parity", self.repo.parity)
-        self.assertEqual(code, 0, err)
 
     def verify(self):
         return run_cli("verify", "--parity", self.repo.parity)

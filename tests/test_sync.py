@@ -7,13 +7,22 @@ from restic_parity import par2
 
 
 class SyncTestCase(unittest.TestCase):
-    """Each test gets a fresh backed-up repo; sync tests change things."""
+    """Each test gets its own clone of one backed-up (not yet initialized)
+    template repo, built once per class; sync tests change things."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.template = TestRepo()
+        make_sample_data(cls.template.source)
+        cls.template.backup()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.template.cleanup()
 
     def setUp(self):
-        self.repo = TestRepo()
+        self.repo = self.template.clone()
         self.addCleanup(self.repo.cleanup)
-        make_sample_data(self.repo.source)
-        self.repo.backup()
 
     def init(self, *extra):
         return run_cli("init", "--repo", self.repo.repo, "--parity", self.repo.parity, *extra)

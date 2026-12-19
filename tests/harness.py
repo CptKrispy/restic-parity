@@ -174,13 +174,18 @@ def corrupt(path, n_bytes=8, seed=0):
     rng = random.Random(seed)
     offsets = sorted(rng.sample(range(size), n_bytes))
     # restic marks repo files read-only; corruption doesn't ask permission.
+    # Real bit rot leaves permissions alone, so put them back afterwards.
+    original_mode = path.stat().st_mode
     os.chmod(path, 0o644)
-    with open(path, "r+b") as f:
-        for offset in offsets:
-            f.seek(offset)
-            original = f.read(1)[0]
-            f.seek(offset)
-            f.write(bytes([original ^ rng.randint(1, 255)]))
+    try:
+        with open(path, "r+b") as f:
+            for offset in offsets:
+                f.seek(offset)
+                original = f.read(1)[0]
+                f.seek(offset)
+                f.write(bytes([original ^ rng.randint(1, 255)]))
+    finally:
+        os.chmod(path, original_mode)
     return offsets
 
 

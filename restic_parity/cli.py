@@ -34,6 +34,11 @@ def build_parser():
     p = sub.add_parser("verify", help="hash-check every protected file (exit codes for cron)")
     p.add_argument("--parity", required=True)
 
+    p = sub.add_parser("repair", help="rebuild damaged files from parity (dry run unless --apply)")
+    p.add_argument("--parity", required=True)
+    p.add_argument("--apply", action="store_true",
+                   help="swap verified fixes into the repo (damaged originals go to quarantine)")
+
     p = sub.add_parser("status", help="show coverage and parity size")
     p.add_argument("--parity", required=True)
     return parser
@@ -78,7 +83,29 @@ def run_verify(args):
     print(f"Checked {result.checked} file(s): {len(result.corrupt)} corrupt, {len(result.missing)} missing, "
           f"{len(result.unprotected) + len(result.pending)} without parity.")
     if result.corrupt:
-        print("Next: restic-parity repair --parity ... (dry run first)", file=sys.stderr)
+        print(f"Next: restic-parity repair --parity {args.parity}   (a dry run; add --apply to fix)",
+              file=sys.stderr)
+    return result.exit_code()
+
+
+def run_repair(args):
+    result = commands.repair(args.parity, apply=args.apply)
+    for relpath in result.repaired:
+        print(f"REPAIRED      {relpath}")
+    for relpath in result.would_repair:
+        print(f"WOULD REPAIR  {relpath} (fix built in staging and verified)")
+    for relpath, reason in result.failed:
+        print(f"CANNOT REPAIR {relpath}: {reason}", file=sys.stderr)
+    for relpath in result.missing:
+        print(f"MISSING       {relpath} (parity can't rebuild a file that's gone)", file=sys.stderr)
+
+    if not (result.repaired or result.would_repair or result.failed or result.missing):
+        print("Nothing to repair: every protected file checks out.")
+    elif result.applied and result.repaired:
+        print(f"Damaged originals kept in quarantine/{result.run_id}/. "
+              "Next: restic check --read-data on the repo.")
+    elif result.would_repair:
+        print("Dry run: the repo was not changed. Run again with --apply to swap the fixes in.")
     return result.exit_code()
 
 
@@ -101,7 +128,8 @@ def run_status(args):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    handlers = {"init": run_init, "sync": run_sync, "verify": run_verify, "status": run_status}
+    handlers = {"init": run_init, "sync": run_sync, "verify": run_verify, "repair": run_repair,
+                "status": run_status}
     try:
         return handlers[args.command](args)
     except commands.ParityError as error:

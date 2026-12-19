@@ -61,6 +61,18 @@ def verify(base_dir, par2_file, target):
     return outcomes[result.returncode]
 
 
+def repair(base_dir, par2_file, target):
+    """Rebuild target in place from its set. Only ever called on a copy in
+    staging: par2 renames the damaged file to NAME.1 and writes the fix as
+    NAME. Returns the same verdicts as verify (ok means it was repaired)."""
+    command = ["par2", "repair", "-q", "-q", "-B", str(base_dir), str(par2_file), str(target)]
+    result = subprocess.run(command, capture_output=True, text=True)
+    outcomes = {0: VERIFY_OK, 1: VERIFY_REPAIRABLE, 2: VERIFY_UNREPAIRABLE}
+    if result.returncode not in outcomes:
+        raise Par2Error(f"par2 repair failed for {target}: {result.stderr.strip() or result.returncode}")
+    return outcomes[result.returncode]
+
+
 def set_files(folder, name):
     """Every par2 file belonging to the set NAME inside folder."""
     folder = Path(folder)

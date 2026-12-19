@@ -1,8 +1,10 @@
 """The work behind each command. cli.py handles arguments and printing;
 this module does the work and raises ParityError when it has to stop."""
 
+import os
 import shutil
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 
 from restic_parity import par2
@@ -54,6 +56,14 @@ class ParityDir:
     def log(self, name, line):
         with open(self.logs / name, "a") as f:
             f.write(f"{now_utc()} {line}\n")
+
+
+def hash_is_right(repo, relpath, stored_hash, actual_hash):
+    """Every file must match the hash recorded at sync. Hash-named files must
+    also match their own name (config has no name to check); requiring both
+    catches a damaged manifest too."""
+    name_hash = repo.expected_hash(relpath)
+    return actual_hash == stored_hash and (name_hash is None or actual_hash == name_hash)
 
 
 def _is_inside(child, parent):
@@ -239,6 +249,39 @@ class VerifyResult:
         return EXIT_OK
 
 
+def scan(parity, manifest, repo):
+    """Hash every protected file and sort out what's wrong. Read-only.
+    Shared by verify and repair, so they can't disagree about 'corrupt'."""
+    result = VerifyResult()
+    rows = manifest.files()
+    current = set(repo.protected_files())
+
+    for row in rows:
+        relpath = row["path"]
+        source = repo.full_path(relpath)
+        if not source.is_file():
+            result.missing.append(relpath)
+            continue
+        result.checked += 1
+        name = Path(relpath).name
+        set_files = par2.set_files(parity.set_folder(relpath), name)
+        if not set_files:
+            result.unprotected.append(relpath)
+
+        if hash_is_right(repo, relpath, row["sha256"], sha256_of(source)):
+            continue
+
+        # Damaged: ask par2 if the set can fix it (only reads, never writes).
+        if set_files:
+            verdict = par2.verify(repo.path, parity.set_folder(relpath) / f"{name}.par2", source)
+        else:
+            verdict = par2.VERIFY_UNREPAIRABLE
+        result.corrupt.append((relpath, verdict))
+
+    result.pending = sorted(current - {row["path"] for row in rows})
+    return result
+
+
 def verify(parity_path):
     """Hash every protected file and compare. Writes nothing except one
     line to logs/verify.log."""
@@ -246,44 +289,157 @@ def verify(parity_path):
     parity, manifest, repo = open_parity(parity_path)
     try:
         refuse_if_locked(repo)
-        result = VerifyResult()
-        rows = manifest.files()
-        current = set(repo.protected_files())
-
-        for row in rows:
-            relpath = row["path"]
-            source = repo.full_path(relpath)
-            if not source.is_file():
-                result.missing.append(relpath)
-                continue
-            result.checked += 1
-            name = Path(relpath).name
-            set_files = par2.set_files(parity.set_folder(relpath), name)
-            if not set_files:
-                result.unprotected.append(relpath)
-
-            actual = sha256_of(source)
-            # Every file must match the hash recorded at sync. Hash-named
-            # files must also match their own name (config has no name to
-            # check); requiring both catches a damaged manifest too.
-            name_hash = repo.expected_hash(relpath)
-            matches_manifest = actual == row["sha256"]
-            matches_name = name_hash is None or actual == name_hash
-            if matches_manifest and matches_name:
-                continue
-
-            # Damaged: ask par2 if the set can fix it (only reads, never writes).
-            if set_files:
-                verdict = par2.verify(repo.path, parity.set_folder(relpath) / f"{name}.par2", source)
-            else:
-                verdict = par2.VERIFY_UNREPAIRABLE
-            result.corrupt.append((relpath, verdict))
-
-        result.pending = sorted(current - {row["path"] for row in rows})
+        result = scan(parity, manifest, repo)
 
         parity.log("verify.log", f"verify: checked {result.checked}, corrupt {len(result.corrupt)}, "
                                  f"missing {len(result.missing)}, unprotected {len(result.unprotected)}, "
                                  f"pending {len(result.pending)}, exit {result.exit_code()}")
+        return result
+    finally:
+        manifest.close()
+
+
+@dataclass
+class RepairResult:
+    applied: bool
+    run_id: str
+    repaired: list = field(default_factory=list)       # fixed in the repo (--apply)
+    would_repair: list = field(default_factory=list)   # dry run: fix built and verified
+    failed: list = field(default_factory=list)         # (path, reason): still damaged
+    missing: list = field(default_factory=list)        # gone: nothing to repair
+
+    def exit_code(self):
+        """Like verify: describes the repo *after* the run."""
+        if self.missing:
+            return EXIT_MISSING
+        if self.failed or self.would_repair:
+            return EXIT_CORRUPT
+        return EXIT_OK
+
+
+def _new_run_id(parity):
+    """A UTC timestamp naming this run's staging and quarantine folders.
+    Two runs in the same second get -2, -3...: quarantine is never reused."""
+    base = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    run_id, n = base, 1
+    while (parity.staging / run_id).exists() or (parity.quarantine / run_id).exists():
+        n += 1
+        run_id = f"{base}-{n}"
+    return run_id
+
+
+def _fsync(path):
+    """Ask the OS to put a file (or a folder's entry list) on disk now,
+    not whenever it gets around to it."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _build_fix(parity, repo, relpath, stored_hash, stage_root):
+    """Repair a copy of the damaged file in staging. Never touches the repo.
+    Returns (fixed_path, damaged_hash, None) or (None, None, reason)."""
+    staged = stage_root / relpath
+    staged.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(repo.full_path(relpath), staged)
+    os.chmod(staged, 0o600)   # restic's files are read-only; par2 must rewrite the copy
+    damaged_hash = sha256_of(staged)   # the exact bytes we're fixing
+
+    name = Path(relpath).name
+    outcome = par2.repair(stage_root, parity.set_folder(relpath) / f"{name}.par2", staged)
+    if outcome != par2.VERIFY_OK:
+        return None, None, f"par2 could not repair it ({outcome})"
+    # Ground rule 3: the fix must prove itself before it goes anywhere.
+    if not hash_is_right(repo, relpath, stored_hash, sha256_of(staged)):
+        return None, None, "the repaired copy failed its SHA-256 check"
+    return staged, damaged_hash, None
+
+
+def _swap_in(parity, repo, relpath, stored_hash, fixed, damaged_hash, run_id):
+    """Quarantine the damaged original and put the verified fix in its place.
+    The rule 2 exception: the only writes this tool makes inside a repo.
+    Returns None on success or a reason the file was left alone."""
+    refuse_if_locked(repo)   # restic may have started since the run began
+
+    original = repo.full_path(relpath)
+    if sha256_of(original) != damaged_hash:
+        return "it changed after it was staged, so it was left alone"
+
+    # Keep the damaged original, and prove the copy is exact.
+    quarantined = parity.quarantine / run_id / relpath
+    quarantined.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(original, quarantined)
+    if sha256_of(quarantined) != damaged_hash:
+        return "the quarantine copy didn't match the original, so it was left alone"
+
+    # Write next to the original, then rename over it. A rename within one
+    # folder is atomic: restic sees the old file or the new one, never half.
+    temp = original.with_name(f".{original.name}.restic-parity-tmp")
+    try:
+        shutil.copyfile(fixed, temp)
+        shutil.copymode(original, temp)
+        if os.geteuid() == 0:
+            # Running as root (a root-owned repo): keep the original owner.
+            # Not covered by the tests, which run as a normal user.
+            st = original.stat()
+            os.chown(temp, st.st_uid, st.st_gid)
+        _fsync(temp)
+        os.replace(temp, original)
+        _fsync(original.parent)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+    if not hash_is_right(repo, relpath, stored_hash, sha256_of(original)):
+        return "SWAPPED FILE FAILED ITS CHECK: the damaged original is in quarantine"
+    return None
+
+
+def repair(parity_path, apply=False):
+    par2.require_par2()
+    parity, manifest, repo = open_parity(parity_path)
+    try:
+        refuse_if_locked(repo)
+        found = scan(parity, manifest, repo)
+        stored = {row["path"]: row["sha256"] for row in manifest.files()}
+        result = RepairResult(applied=apply, run_id=_new_run_id(parity), missing=found.missing)
+        stage_root = parity.staging / result.run_id
+        mode = "apply" if apply else "dry run"
+
+        for relpath, verdict in found.corrupt:
+            if verdict != par2.VERIFY_REPAIRABLE:
+                result.failed.append((relpath, f"damage is {verdict}"))
+                continue
+            fixed, damaged_hash, reason = _build_fix(parity, repo, relpath, stored[relpath], stage_root)
+            if reason:
+                result.failed.append((relpath, reason))
+            elif not apply:
+                result.would_repair.append(relpath)
+            else:
+                try:
+                    reason = _swap_in(parity, repo, relpath, stored[relpath], fixed, damaged_hash, result.run_id)
+                except ParityError:
+                    parity.log("repair.log", f"repair {result.run_id}: stopped before {relpath}: repo locked")
+                    raise
+                if reason:
+                    result.failed.append((relpath, reason))
+                else:
+                    result.repaired.append(relpath)
+                    parity.log("repair.log", f"repair {result.run_id}: repaired {relpath} "
+                                             f"(original in quarantine/{result.run_id}/{relpath})")
+
+        for relpath, reason in result.failed:
+            parity.log("repair.log", f"repair {result.run_id} ({mode}): could not repair {relpath}: {reason}")
+        parity.log("repair.log", f"repair {result.run_id} ({mode}): repaired {len(result.repaired)}, "
+                                 f"would repair {len(result.would_repair)}, failed {len(result.failed)}, "
+                                 f"missing {len(result.missing)}, exit {result.exit_code()}")
+
+        # A dry run never keeps its staged copies. An applied run keeps them
+        # only when something failed, for a human to look at.
+        if stage_root.exists() and (not apply or not result.failed):
+            shutil.rmtree(stage_root)
         return result
     finally:
         manifest.close()

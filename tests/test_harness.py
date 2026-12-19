@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harness import HASHED_FOLDERS, TestRepo, corrupt, make_sample_data, sha256_of
+from harness import HASHED_FOLDERS, TestRepo, corrupt, make_sample_data, marked_folder, sha256_of
 
 
 class TestWithRepo(unittest.TestCase):
@@ -54,11 +54,10 @@ class TestCorruptionIsDetected(unittest.TestCase):
 
 class TestCorruptHelper(unittest.TestCase):
     def setUp(self):
-        self.repo = TestRepo()  # used only for its marked temp folder
-        self.addCleanup(self.repo.cleanup)
+        self.root = self.enterContext(marked_folder())
 
     def _sample_file(self, name):
-        path = self.repo.root / name
+        path = self.root / name
         path.write_bytes(bytes(range(256)) * 64)  # 16 KiB of known content
         return path
 

@@ -1,0 +1,61 @@
+"""A thin wrapper around the par2 command-line program (par2cmdline).
+
+par2 writes one small index file (NAME.par2) plus recovery volumes
+(NAME.vol000+200.par2 and so on) for each set. We keep one set per repo file.
+"""
+
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+# Matches "NAME.par2" and "NAME.vol000+200.par2", capturing NAME.
+PAR2_FILE = re.compile(r"^(?P<name>.+?)(\.vol\d+\+\d+)?\.par2$")
+
+
+class Par2Error(Exception):
+    pass
+
+
+def require_par2():
+    if shutil.which("par2") is None:
+        raise Par2Error("par2 not found: install par2cmdline (on Arch: sudo pacman -S par2cmdline)")
+
+
+def create(base_dir, source, par2_file, redundancy):
+    """Make a par2 set for one file.
+
+    base_dir: the folder par2 records paths relative to (the repo root), so
+              the set remembers 'data/ab/ab12...' and can later repair a copy
+              of that file under any other base folder (staging).
+    source:   the file to protect, inside base_dir.
+    par2_file: where to write NAME.par2; the volumes land next to it.
+    """
+    command = [
+        "par2", "create",
+        "-q", "-q",            # quiet: only errors
+        f"-r{redundancy}",     # recovery data as a percentage of the file
+        "-n1",                 # one recovery volume file, not a dozen
+        "-B", str(base_dir),
+        str(par2_file), str(source),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Par2Error(f"par2 create failed for {source}: {result.stderr.strip() or result.returncode}")
+
+
+def set_files(folder, name):
+    """Every par2 file belonging to the set NAME inside folder."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    return sorted(
+        p for p in folder.iterdir()
+        if p.is_file() and (m := PAR2_FILE.match(p.name)) and m["name"] == name
+    )
+
+
+def protected_name(par2_filename):
+    """'ab12.vol000+200.par2' -> 'ab12'; None if it isn't a par2 file."""
+    match = PAR2_FILE.match(par2_filename)
+    return match["name"] if match else None

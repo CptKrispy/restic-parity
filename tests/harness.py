@@ -5,7 +5,7 @@ marks. Nothing in this file may touch a real backup repository (ground rule 1),
 and corrupt() enforces that in code rather than trusting the caller.
 """
 
-import hashlib
+import contextlib
 import os
 import random
 import secrets
@@ -14,29 +14,14 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from restic_parity.repo import HASHED_FOLDERS, sha256_of  # noqa: F401 (re-exported for tests)
+
 # A file with this name marks a folder as "made by the test harness".
 # corrupt() refuses to touch anything that isn't inside such a folder.
 MARKER_NAME = ".restic-parity-test"
 
 # Tests read the repo password from this environment variable (ground rule 5).
 PASSWORD_ENV = "RESTIC_PARITY_TEST_PASSWORD"
-
-# The folders restic names by content hash. locks/ is hash-named too, but lock
-# files are short-lived, so the tool never protects them.
-HASHED_FOLDERS = ("data", "index", "snapshots", "keys")
-
-
-def sha256_of(path):
-    """Return the SHA-256 of a file as lowercase hex, reading it in chunks.
-
-    Pack files can be large, so we never load a whole file into memory.
-    """
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
 
 def test_password():
     """Get the test password from the environment, or make a random one.
@@ -49,6 +34,18 @@ def test_password():
         password = secrets.token_hex(16)
         os.environ[PASSWORD_ENV] = password
     return password
+
+
+@contextlib.contextmanager
+def marked_folder():
+    """A marked temp folder with no repo in it, for tests that only need
+    somewhere corrupt() is allowed to work. Skips the slow restic init."""
+    root = Path(tempfile.mkdtemp(prefix="restic-parity-test-"))
+    (root / MARKER_NAME).write_text("created by the restic-parity test harness\n")
+    try:
+        yield root
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 class TestRepo:
@@ -67,6 +64,7 @@ class TestRepo:
         self.root = Path(tempfile.mkdtemp(prefix="restic-parity-test-"))
         (self.root / MARKER_NAME).write_text("created by the restic-parity test harness\n")
         self.repo = self.root / "repo"
+        self.parity = self.root / "parity"   # outside the repo, created by init
         self.source = self.root / "source"
         self.source.mkdir()
         self.restic("init")

@@ -1,0 +1,165 @@
+"""Test helpers: throwaway restic repos, sample data, and deliberate corruption.
+
+Everything here works inside a temporary folder that this module creates and
+marks. Nothing in this file may touch a real backup repository (ground rule 1),
+and corrupt() enforces that in code rather than trusting the caller.
+"""
+
+import hashlib
+import os
+import random
+import secrets
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+# A file with this name marks a folder as "made by the test harness".
+# corrupt() refuses to touch anything that isn't inside such a folder.
+MARKER_NAME = ".restic-parity-test"
+
+# Tests read the repo password from this environment variable (ground rule 5).
+PASSWORD_ENV = "RESTIC_PARITY_TEST_PASSWORD"
+
+# The folders restic names by content hash. locks/ is hash-named too, but lock
+# files are short-lived, so the tool never protects them.
+HASHED_FOLDERS = ("data", "index", "snapshots", "keys")
+
+
+def sha256_of(path):
+    """Return the SHA-256 of a file as lowercase hex, reading it in chunks.
+
+    Pack files can be large, so we never load a whole file into memory.
+    """
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def test_password():
+    """Get the test password from the environment, or make a random one.
+
+    The random password exists only in this process's memory and in the
+    environment handed to restic. It is never written to disk or printed.
+    """
+    password = os.environ.get(PASSWORD_ENV)
+    if not password:
+        password = secrets.token_hex(16)
+        os.environ[PASSWORD_ENV] = password
+    return password
+
+
+class TestRepo:
+    """A throwaway restic repository in its own marked temp folder.
+
+    Use it as a context manager so the folder is always cleaned up:
+
+        with TestRepo() as repo:
+            repo.backup(some_folder)
+    """
+
+    # Tell unittest's discovery this is a helper, not a test case.
+    __test__ = False
+
+    def __init__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="restic-parity-test-"))
+        (self.root / MARKER_NAME).write_text("created by the restic-parity test harness\n")
+        self.repo = self.root / "repo"
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.restic("init")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.cleanup()
+
+    def cleanup(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def restic(self, *args, check=True):
+        """Run restic against this repo and return the finished process.
+
+        --no-cache keeps restic from reading or writing ~/.cache/restic, so a
+        corrupted pack can't hide behind a cached copy and test runs leave no
+        litter behind.
+        """
+        env = dict(os.environ)
+        env["RESTIC_PASSWORD"] = test_password()
+        command = ["restic", "--no-cache", "--quiet", "-r", str(self.repo), *args]
+        return subprocess.run(command, env=env, capture_output=True, text=True, check=check)
+
+    def backup(self, folder=None):
+        # A 4 MiB pack size (restic's minimum) splits our ~12 MiB of sample data
+        # into several packs, so there is more than one file worth protecting.
+        self.restic("backup", "--pack-size", "4", str(folder or self.source))
+
+    def check_read_data(self):
+        """Run a full restic check. Returns the process; check=False so a
+        failing check is a result to inspect, not an exception."""
+        return self.restic("check", "--read-data", check=False)
+
+    def files_in(self, folder):
+        """All files under one repo folder (data/ has two-letter subfolders)."""
+        return sorted(p for p in (self.repo / folder).rglob("*") if p.is_file())
+
+    def data_packs(self):
+        return self.files_in("data")
+
+
+def make_sample_data(folder, seed=1234):
+    """Fill a folder with repeatable fake files: random binaries, some text,
+    nested folders and one exact duplicate (restic should store it once).
+
+    The same seed always produces byte-identical files, so a failing test can
+    be rerun with the same data.
+    """
+    rng = random.Random(seed)
+    folder = Path(folder)
+    for i in range(12):
+        sub = folder / f"dir{i % 3}"
+        sub.mkdir(parents=True, exist_ok=True)
+        # Random bytes don't compress, so the repo ends up about this big too.
+        size = rng.randint(512 * 1024, 1536 * 1024)
+        (sub / f"blob{i}.bin").write_bytes(rng.randbytes(size))
+    (folder / "notes.txt").write_text("".join(f"line {n}\n" for n in range(2000)))
+    shutil.copy(folder / "dir0" / "blob0.bin", folder / "duplicate.bin")
+
+
+def _inside_marked_folder(path):
+    """True if path sits under a folder that contains the harness marker."""
+    for parent in Path(path).resolve().parents:
+        if (parent / MARKER_NAME).is_file():
+            return True
+    return False
+
+
+def corrupt(path, n_bytes=8, seed=0):
+    """Flip n_bytes bytes at seeded, distinct offsets in a file, in place.
+
+    Returns the sorted list of offsets that changed. Each byte is XORed with a
+    value from 1 to 255, so it is guaranteed to differ from the original.
+    Refuses to run on files outside a folder the harness created.
+    """
+    path = Path(path)
+    if not _inside_marked_folder(path):
+        raise PermissionError(f"refusing to corrupt {path}: not inside a test-harness folder")
+
+    size = path.stat().st_size
+    if n_bytes > size:
+        raise ValueError(f"cannot flip {n_bytes} bytes in a {size}-byte file")
+
+    rng = random.Random(seed)
+    offsets = sorted(rng.sample(range(size), n_bytes))
+    # restic marks repo files read-only; corruption doesn't ask permission.
+    os.chmod(path, 0o644)
+    with open(path, "r+b") as f:
+        for offset in offsets:
+            f.seek(offset)
+            original = f.read(1)[0]
+            f.seek(offset)
+            f.write(bytes([original ^ rng.randint(1, 255)]))
+    return offsets

@@ -31,6 +31,9 @@ def build_parser():
     p = sub.add_parser("sync", help="add parity for new repo files, drop it for removed ones")
     p.add_argument("--parity", required=True)
 
+    p = sub.add_parser("verify", help="hash-check every protected file (exit codes for cron)")
+    p.add_argument("--parity", required=True)
+
     p = sub.add_parser("status", help="show coverage and parity size")
     p.add_argument("--parity", required=True)
     return parser
@@ -45,6 +48,8 @@ def run_init(args):
 def run_sync(args):
     result = commands.sync(args.parity)
     print(f"Added parity for {len(result.added)} file(s), removed {len(result.removed)}.")
+    if result.rebuilt:
+        print(f"Rebuilt missing parity for {len(result.rebuilt)} file(s).")
     if result.orphans_cleaned:
         print(f"Cleaned up {result.orphans_cleaned} leftover file(s) from an interrupted sync.")
     for relpath, reason in result.refused:
@@ -54,6 +59,27 @@ def run_sync(args):
               file=sys.stderr)
         return commands.EXIT_REFUSED
     return commands.EXIT_OK
+
+
+def run_verify(args):
+    result = commands.verify(args.parity)
+    # Problems go to stderr, so cron mail or a log shows them even when
+    # stdout is discarded.
+    for relpath in result.missing:
+        print(f"MISSING     {relpath} (cannot be repaired: parity fixes damaged files, not absent ones)",
+              file=sys.stderr)
+    for relpath, verdict in result.corrupt:
+        print(f"CORRUPT     {relpath} ({verdict})", file=sys.stderr)
+    for relpath in result.unprotected:
+        print(f"UNPROTECTED {relpath} (par2 set is gone: run sync)", file=sys.stderr)
+    for relpath in result.pending:
+        print(f"PENDING     {relpath} (no parity yet: run sync)", file=sys.stderr)
+
+    print(f"Checked {result.checked} file(s): {len(result.corrupt)} corrupt, {len(result.missing)} missing, "
+          f"{len(result.unprotected) + len(result.pending)} without parity.")
+    if result.corrupt:
+        print("Next: restic-parity repair --parity ... (dry run first)", file=sys.stderr)
+    return result.exit_code()
 
 
 def run_status(args):
@@ -75,7 +101,7 @@ def run_status(args):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    handlers = {"init": run_init, "sync": run_sync, "status": run_status}
+    handlers = {"init": run_init, "sync": run_sync, "verify": run_verify, "status": run_status}
     try:
         return handlers[args.command](args)
     except commands.ParityError as error:

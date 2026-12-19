@@ -6,6 +6,7 @@ and corrupt() enforces that in code rather than trusting the caller.
 """
 
 import contextlib
+import io
 import os
 import random
 import secrets
@@ -14,6 +15,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from restic_parity import cli
 from restic_parity.repo import HASHED_FOLDERS, sha256_of  # noqa: F401 (re-exported for tests)
 
 # A file with this name marks a folder as "made by the test harness".
@@ -161,3 +163,33 @@ def corrupt(path, n_bytes=8, seed=0):
             f.seek(offset)
             f.write(bytes([original ^ rng.randint(1, 255)]))
     return offsets
+
+
+def run_cli(*args):
+    """Run the CLI in-process. Returns (exit code, stdout, stderr)."""
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        code = cli.main([str(a) for a in args])
+    return code, out.getvalue(), err.getvalue()
+
+
+def repo_fingerprint(root, skip=()):
+    """Everything about a folder's files we promise not to change: the listing
+    (folders included), and each file's hash, size, permissions and mtime.
+    skip: top-level names to leave out (the parity folder's logs/)."""
+    print_ = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if rel.split("/")[0] in skip:
+            continue
+        st = path.stat()
+        if path.is_dir():
+            print_[rel] = ("dir", st.st_mode, st.st_mtime_ns)
+        else:
+            print_[rel] = (sha256_of(path), st.st_size, st.st_mode, st.st_mtime_ns)
+    return print_
+
+
+def parity_files(test_repo):
+    return sorted(p.relative_to(test_repo.parity).as_posix()
+                  for p in (test_repo.parity / "par2").rglob("*.par2"))

@@ -1,38 +1,9 @@
 """Phase 2: init, sync and status."""
 
-import contextlib
-import io
 import unittest
 
-from harness import TestRepo, corrupt, make_sample_data, sha256_of
-from restic_parity import cli, par2
-
-
-def run_cli(*args):
-    """Run the CLI in-process. Returns (exit code, stdout, stderr)."""
-    out, err = io.StringIO(), io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        code = cli.main([str(a) for a in args])
-    return code, out.getvalue(), err.getvalue()
-
-
-def repo_fingerprint(repo_root):
-    """Everything about a repo's files we promise not to change: the listing
-    (folders included), and each file's hash, size, permissions and mtime."""
-    print_ = {}
-    for path in sorted(repo_root.rglob("*")):
-        rel = path.relative_to(repo_root).as_posix()
-        st = path.stat()
-        if path.is_dir():
-            print_[rel] = ("dir", st.st_mode, st.st_mtime_ns)
-        else:
-            print_[rel] = (sha256_of(path), st.st_size, st.st_mode, st.st_mtime_ns)
-    return print_
-
-
-def parity_files(test_repo):
-    return sorted(p.relative_to(test_repo.parity).as_posix()
-                  for p in (test_repo.parity / "par2").rglob("*.par2"))
+from harness import TestRepo, corrupt, make_sample_data, parity_files, repo_fingerprint, run_cli
+from restic_parity import par2
 
 
 class SyncTestCase(unittest.TestCase):

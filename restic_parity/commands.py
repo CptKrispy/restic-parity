@@ -14,7 +14,10 @@ FORMAT_VERSION = "1"
 # Exit codes (see CLAUDE.md). 64 and 75 come from the BSD sysexits
 # convention: 64 = "you used it wrong", 75 = "temporary, try again later".
 EXIT_OK = 0
-EXIT_REFUSED = 1
+EXIT_REFUSED = 1        # sync: a file was already corrupt before parity existed
+EXIT_CORRUPT = 1        # verify: a protected file fails its hash
+EXIT_PENDING = 2        # verify: files without parity (run sync)
+EXIT_MISSING = 3        # verify: a protected file is gone (can't be repaired)
 EXIT_USAGE = 64
 EXIT_TOOL_FAILED = 70   # EX_SOFTWARE: par2 itself failed
 EXIT_LOCKED = 75
@@ -83,6 +86,14 @@ def init(repo_path, parity_path, redundancy=10):
     return parity
 
 
+def refuse_if_locked(repo):
+    """Ground rule 4: a lock means restic is (or was) busy; files may be
+    mid-write or about to be pruned. Come back later."""
+    if repo.locks_present():
+        raise ParityError("the repo has locks (restic is running, or a stale lock: see 'restic unlock')",
+                          EXIT_LOCKED)
+
+
 def open_parity(parity_path):
     """Open an existing parity folder and the repo it belongs to."""
     parity = ParityDir(parity_path)
@@ -101,6 +112,7 @@ class SyncResult:
     added: list = field(default_factory=list)
     removed: list = field(default_factory=list)
     refused: list = field(default_factory=list)   # (path, reason)
+    rebuilt: list = field(default_factory=list)
     orphans_cleaned: int = 0
 
 
@@ -156,11 +168,7 @@ def sync(parity_path):
     par2.require_par2()
     parity, manifest, repo = open_parity(parity_path)
     try:
-        # Ground rule 4: a lock means restic is (or was) busy; files may be
-        # mid-write or about to be pruned. Come back later.
-        if repo.locks_present():
-            raise ParityError("the repo has locks (restic is running, or a stale lock: see 'restic unlock')",
-                              EXIT_LOCKED)
+        refuse_if_locked(repo)
 
         result = SyncResult()
         known = manifest.paths()
@@ -168,6 +176,20 @@ def sync(parity_path):
 
         redundancy = int(manifest.get_setting("redundancy"))
         current = set(repo.protected_files())
+
+        # A manifest row whose par2 set has gone (deleted by hand, lost disk
+        # sector in the parity folder). Rebuild it, but only from a file that
+        # still matches the hash we recorded: never from rot.
+        stored = {row["path"]: row["sha256"] for row in manifest.files()}
+        for relpath in sorted(known & current):
+            if par2.set_files(parity.set_folder(relpath), Path(relpath).name):
+                continue
+            if sha256_of(repo.full_path(relpath)) != stored[relpath]:
+                result.refused.append((relpath, "parity is gone and the file no longer matches its hash"))
+                continue
+            manifest.remove_file(relpath)
+            _protect(parity, repo, manifest, relpath, redundancy)
+            result.rebuilt.append(relpath)
 
         for relpath in sorted(current - known):
             reason = _protect(parity, repo, manifest, relpath, redundancy)
@@ -188,9 +210,80 @@ def sync(parity_path):
 
         manifest.set_setting("last_sync", now_utc())
         parity.log("sync.log", f"sync: added {len(result.added)}, removed {len(result.removed)}, "
-                               f"refused {len(result.refused)}, orphans cleaned {result.orphans_cleaned}")
+                               f"rebuilt {len(result.rebuilt)}, refused {len(result.refused)}, "
+                               f"orphans cleaned {result.orphans_cleaned}")
         for relpath, reason in result.refused:
             parity.log("sync.log", f"refused {relpath}: {reason}")
+        return result
+    finally:
+        manifest.close()
+
+
+@dataclass
+class VerifyResult:
+    checked: int = 0
+    missing: list = field(default_factory=list)       # protected, gone from the repo
+    corrupt: list = field(default_factory=list)       # (path, par2 verdict)
+    unprotected: list = field(default_factory=list)   # in the manifest, par2 set gone
+    pending: list = field(default_factory=list)       # in the repo, never synced
+
+    def exit_code(self):
+        """The worst problem wins: gone for good, then damaged, then
+        housekeeping. Every problem is still listed in the output."""
+        if self.missing:
+            return EXIT_MISSING
+        if self.corrupt:
+            return EXIT_CORRUPT
+        if self.unprotected or self.pending:
+            return EXIT_PENDING
+        return EXIT_OK
+
+
+def verify(parity_path):
+    """Hash every protected file and compare. Writes nothing except one
+    line to logs/verify.log."""
+    par2.require_par2()
+    parity, manifest, repo = open_parity(parity_path)
+    try:
+        refuse_if_locked(repo)
+        result = VerifyResult()
+        rows = manifest.files()
+        current = set(repo.protected_files())
+
+        for row in rows:
+            relpath = row["path"]
+            source = repo.full_path(relpath)
+            if not source.is_file():
+                result.missing.append(relpath)
+                continue
+            result.checked += 1
+            name = Path(relpath).name
+            set_files = par2.set_files(parity.set_folder(relpath), name)
+            if not set_files:
+                result.unprotected.append(relpath)
+
+            actual = sha256_of(source)
+            # Every file must match the hash recorded at sync. Hash-named
+            # files must also match their own name (config has no name to
+            # check); requiring both catches a damaged manifest too.
+            name_hash = repo.expected_hash(relpath)
+            matches_manifest = actual == row["sha256"]
+            matches_name = name_hash is None or actual == name_hash
+            if matches_manifest and matches_name:
+                continue
+
+            # Damaged: ask par2 if the set can fix it (only reads, never writes).
+            if set_files:
+                verdict = par2.verify(repo.path, parity.set_folder(relpath) / f"{name}.par2", source)
+            else:
+                verdict = par2.VERIFY_UNREPAIRABLE
+            result.corrupt.append((relpath, verdict))
+
+        result.pending = sorted(current - {row["path"] for row in rows})
+
+        parity.log("verify.log", f"verify: checked {result.checked}, corrupt {len(result.corrupt)}, "
+                                 f"missing {len(result.missing)}, unprotected {len(result.unprotected)}, "
+                                 f"pending {len(result.pending)}, exit {result.exit_code()}")
         return result
     finally:
         manifest.close()

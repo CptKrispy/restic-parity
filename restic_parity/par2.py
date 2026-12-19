@@ -44,6 +44,23 @@ def create(base_dir, source, par2_file, redundancy):
         raise Par2Error(f"par2 create failed for {source}: {result.stderr.strip() or result.returncode}")
 
 
+# What par2 verify's exit code means (par2cmdline 2.0.0, checked by hand).
+VERIFY_OK = "ok"
+VERIFY_REPAIRABLE = "repairable"
+VERIFY_UNREPAIRABLE = "beyond parity"
+
+
+def verify(base_dir, par2_file, target):
+    """Ask par2 whether target can be rebuilt from its set. Read-only:
+    par2 verify never writes, which the phase 3 tests check."""
+    command = ["par2", "verify", "-q", "-q", "-B", str(base_dir), str(par2_file), str(target)]
+    result = subprocess.run(command, capture_output=True, text=True)
+    outcomes = {0: VERIFY_OK, 1: VERIFY_REPAIRABLE, 2: VERIFY_UNREPAIRABLE}
+    if result.returncode not in outcomes:
+        raise Par2Error(f"par2 verify failed for {target}: {result.stderr.strip() or result.returncode}")
+    return outcomes[result.returncode]
+
+
 def set_files(folder, name):
     """Every par2 file belonging to the set NAME inside folder."""
     folder = Path(folder)

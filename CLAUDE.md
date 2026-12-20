@@ -56,7 +56,8 @@ readable and commented (explain *why*, not *what*), and walk through each diff.
   failure. Off-disk copies of the repo are the answer to drive failure.
 - Plain `sync` can't tell a prune from an accidental deletion (both are "gone");
   it logs every removal. `wrap` puts verify before the command, so an accident is
-  reported (exit 3) before sync forgets it.
+  reported (exit 3) before sync forgets it. `--skip-verify` still checks every
+  protected file exists (no reading) and refuses with 65 if one is missing.
 - Repair stays manual (`--apply`) until real-world logs earn `--auto-repair`.
 - Output: `--json` on sync, verify, repair, wrap and status prints one object
   (`schema_version`, `command`, `exit_code`, ...) on stdout; under `wrap --json`
@@ -78,8 +79,10 @@ readable and commented (explain *why*, not *what*), and walk through each diff.
   check) and confirm its test fails. A test that can't fail proves nothing.
 - Tests build one template repo per class and give each test a `clone()`.
 - Agents (including future Claude sessions) work on the code against throwaway
-  repos only. Operating a real repo follows docs/RUNBOOK.md (phase 9) and its
-  approval tiers.
+  repos only. Operating a real repo follows docs/RUNBOOK.md and its approval
+  tiers.
+- Each RUNBOOK procedure is run by a test (tests/test_runbook.py); change both
+  together.
 
 ## Phases
 Phases 1-8 are done; see `git log`.

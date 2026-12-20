@@ -705,6 +705,16 @@ class WrapResult:
         return EXIT_REFUSED if self.synced.refused else EXIT_OK
 
 
+def _missing_files(parity_path):
+    """Protected files that are no longer in the repo. Only checks that each
+    file exists (no reading), so it takes seconds even on a big repo."""
+    parity, manifest, repo = open_parity(parity_path)
+    try:
+        return [relpath for relpath in manifest.paths() if not repo.full_path(relpath).is_file()]
+    finally:
+        manifest.close()
+
+
 def wrap(parity_path, command, skip_verify=False, after_verify=None, command_stdout=None):
     """verify, then run a restic command, then sync: the safe order, every
     time. restic reads its own password from the environment; this tool
@@ -730,7 +740,16 @@ def wrap(parity_path, command, skip_verify=False, after_verify=None, command_std
 
     result = WrapResult()
     if skip_verify:
+        # Skipping verify skips the slow part (reading every file), not the
+        # safety order: if a protected file has gone missing, the sync after
+        # the command would forget it, and the next verify would look clean.
         parity.event("wrap", "verify_skipped", restic_command=command)
+        missing = _missing_files(parity_path)
+        if missing:
+            parity.event("wrap", "refused", restic_command=command, missing=missing)
+            raise ParityError(f"{len(missing)} protected file(s) missing from the repo, e.g. {missing[0]}: "
+                              "run 'restic-parity verify' and see docs/RUNBOOK.md (exit 3)",
+                              EXIT_NEEDS_REPAIR)
     else:
         result.verified = verify(parity_path)   # refuses a locked repo (75)
         if after_verify is not None:

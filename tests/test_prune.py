@@ -169,6 +169,18 @@ class TestWrapSafetyChecks(PruneTestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(len(events(self.repo, "verify")), verifies_before)   # verify really didn't run
 
+    def test_skip_verify_still_refuses_when_files_are_missing(self):
+        # Otherwise the nightly backup's sync would quietly forget a pack
+        # that vanished by accident, and the next verify would look clean.
+        pack = self.repo.data_packs()[0]
+        pack.unlink()
+        code, _, err = self.wrap(*self.restic_command("backup", str(self.repo.source)), skip_verify=True)
+        self.assertEqual(code, 65)
+        self.assertIn("missing", err)
+        self.assertEqual(self.snapshot_count(), 2)                     # restic never ran
+        self.assertEqual(events(self.repo, "sync", "removed"), [])     # nothing was forgotten
+        self.assertEqual(run_cli("verify", "--parity", self.repo.parity)[0], 3)   # still reported
+
     def test_wrapped_backup_adds_parity(self):
         (self.repo.source / "tonight.bin").write_bytes(b"nightly " * 60000)
         code, _, err = self.wrap(*self.restic_command("backup", str(self.repo.source)), skip_verify=True)

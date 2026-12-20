@@ -106,7 +106,7 @@ After `init`, every command needs only `--parity`.
 | `sync [--deep] [--accept-config]` | Build parity for new repo files, drop it for removed ones, rebuild lost sets. Safe to rerun. `--deep` also rebuilds sets whose par2 files fail their check. `--accept-config` records a deliberately changed `config` (after `restic migrate`). |
 | `verify [--deep] [--subset N/M]` | Hash every protected file. `--deep` also checks the par2 files. `--subset 3/7` (or `auto/7`) hashes one seventh of the repo, so a nightly run covers it weekly. |
 | `repair [--apply]` | Rebuild damaged files. Dry run unless `--apply`. |
-| `wrap [--skip-verify] -- restic …` | Verify, run a restic command, then sync: the safe order, every time. Refuses to run the command if verify found damage. |
+| `wrap [--skip-verify] -- restic …` | Verify, run a restic command, then sync: the safe order, every time. Refuses to run the command if verify found damage. `--skip-verify` skips the slow read but still refuses if a protected file is missing, so the sync can't quietly forget it. |
 | `status [--prometheus FILE]` | Coverage, sizes, quarantine. Optionally writes metrics for node_exporter. |
 
 `sync`, `verify`, `repair`, `wrap` and `status` take `--json` for one
@@ -140,9 +140,9 @@ this for you. A crontab:
 RESTIC_PASSWORD_FILE=/root/.config/restic/password
 P=/srv/restic-parity
 
-# 01:00  check one seventh of the repo (every file's presence is checked every night)
+# 01:00  read and check one seventh of the repo, so all of it every week
 0 1 * * *  restic-parity verify --parity $P --subset auto/7
-# 02:00  back up, then protect the new files
+# 02:00  back up, then protect the new files (refuses if a protected file went missing)
 0 2 * * *  restic-parity wrap --parity $P --skip-verify -- restic -r /srv/restic-repo backup /home
 # Sunday 03:00  prune, with a full verify first (wrap refuses to prune a damaged repo)
 0 3 * * 0  restic-parity wrap --parity $P -- restic -r /srv/restic-repo forget --keep-daily 7 --keep-weekly 4 --prune

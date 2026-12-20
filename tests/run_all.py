@@ -10,6 +10,7 @@ all of them. Exits non-zero if anything fails.
 
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -17,17 +18,30 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# The slowest file takes under 30 s. A file still running after this is
+# stuck, and its output so far shows which test (-v names each one).
+TIMEOUT_SECONDS = 300
 
 
 def run_file(test_file):
     started = time.monotonic()
-    result = subprocess.run(
-        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", test_file.name],
-        cwd=ROOT, capture_output=True, text=True,
+    # Own process group, so a timeout can stop the tests *and* any restic or
+    # par2 they started (those would otherwise keep the output pipe open).
+    process = subprocess.Popen(
+        [sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests", "-p", test_file.name],
+        cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, start_new_session=True,
     )
-    output = result.stdout + result.stderr
+    try:
+        output, _ = process.communicate(timeout=TIMEOUT_SECONDS)
+        code = process.returncode
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        output, _ = process.communicate()
+        output += f"\n*** stopped after {TIMEOUT_SECONDS} s: the last test named above is the stuck one ***"
+        code = -1
     ran = re.search(r"Ran (\d+) tests?", output)
-    return test_file.name, result.returncode, int(ran.group(1)) if ran else 0, time.monotonic() - started, output
+    return test_file.name, code, int(ran.group(1)) if ran else 0, time.monotonic() - started, output
 
 
 def main():

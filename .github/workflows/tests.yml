@@ -11,6 +11,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 20   # the suite takes under a minute; a hang shouldn't cost 6 hours
     strategy:
       fail-fast: false   # see every Python version's result, not just the first failure
       matrix:

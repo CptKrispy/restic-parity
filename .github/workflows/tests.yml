@@ -42,5 +42,16 @@ jobs:
       - name: Versions
         run: python --version; restic version; par2 --version | head -1
 
+      # Temporary: the tests ran 10-25x slower here than on the dev machine.
+      # Is par2 itself slow on this runner, or only when crowded?
+      - name: par2 speed check
+        run: |
+          echo "CPUs: $(nproc)"
+          head -c 16777216 /dev/urandom > pack.bin
+          time par2 create -q -q -r10 -n1 pack.par2 pack.bin
+          rm -f pack*.par2
+          time par2 create -q -q -t1 -r10 -n1 pack.par2 pack.bin
+          rm -f pack*
+
       - name: Tests
         run: python tests/run_all.py

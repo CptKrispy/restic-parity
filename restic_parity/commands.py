@@ -1,6 +1,8 @@
 """The work behind each command. cli.py handles arguments and printing;
 this module does the work and raises ParityError when it has to stop."""
 
+import contextlib
+import fcntl
 import os
 import shutil
 import subprocess
@@ -23,7 +25,7 @@ EXIT_PENDING = 2        # verify: files without parity (run sync)
 EXIT_MISSING = 3        # verify: a protected file is gone (can't be repaired)
 EXIT_NEEDS_REPAIR = 65   # wrap: verify found damage, command not run (EX_DATAERR)
 EXIT_USAGE = 64
-EXIT_TOOL_FAILED = 70   # EX_SOFTWARE: par2 itself failed
+EXIT_INTERNAL = 70      # EX_SOFTWARE: the tool (or par2) broke; your data isn't the problem
 EXIT_LOCKED = 75
 
 
@@ -98,6 +100,27 @@ def init(repo_path, parity_path, redundancy=10):
     return parity
 
 
+LOCK_NAME = "restic-parity.lock"
+
+
+@contextlib.contextmanager
+def parity_lock(parity_path):
+    """Hold an exclusive lock on the parity folder for one whole command, so
+    two runs (a cron sync and a manual repair, say) can never interleave.
+
+    flock belongs to the open file: when the process ends, however it ends,
+    the kernel releases it. A crash can't leave a stale lock behind."""
+    parity = ParityDir(parity_path)
+    if not parity.manifest_path.is_file():
+        raise ParityError(f"{parity.root} is not a restic-parity folder (run init first)")
+    with open(parity.root / LOCK_NAME, "a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ParityError("another restic-parity is already running on this parity folder", EXIT_LOCKED)
+        yield   # the lock is released when the file closes
+
+
 def refuse_if_locked(repo):
     """Ground rule 4: a lock means restic is (or was) busy; files may be
     mid-write or about to be pruned. Come back later."""
@@ -119,9 +142,14 @@ def open_parity(parity_path):
     return parity, manifest, repo
 
 
+# _protect's answer when the file disappeared while we worked on it.
+VANISHED = "vanished while being protected (pruned mid-sync?)"
+
+
 @dataclass
 class SyncResult:
     added: list = field(default_factory=list)
+    vanished: list = field(default_factory=list)   # listed, then gone before parity was made
     removed: list = field(default_factory=list)
     refused: list = field(default_factory=list)   # (path, reason)
     rebuilt: list = field(default_factory=list)
@@ -160,8 +188,11 @@ def _protect(parity, repo, manifest, relpath, redundancy):
     """Make and install the par2 set for one repo file. Returns a refusal
     reason, or None on success."""
     source = repo.full_path(relpath)
-    size = source.stat().st_size
-    actual = sha256_of(source)
+    try:
+        size = source.stat().st_size
+        actual = sha256_of(source)
+    except FileNotFoundError:
+        return VANISHED
     expected = repo.expected_hash(relpath)
     # Parity built from rotten data would faithfully "repair" back to rot.
     if expected is not None and actual != expected:
@@ -171,7 +202,13 @@ def _protect(parity, repo, manifest, relpath, redundancy):
     name = Path(relpath).name
     work = parity.tmp / name
     work.mkdir()
-    par2.create(repo.path, source, work / f"{name}.par2", redundancy)
+    try:
+        par2.create(repo.path, source, work / f"{name}.par2", redundancy)
+    except par2.Par2Error:
+        shutil.rmtree(work)
+        if not source.exists():
+            return VANISHED
+        raise
 
     # Then move it into place, and only then record it in the manifest.
     target = parity.set_folder(relpath)
@@ -205,16 +242,25 @@ def sync(parity_path):
         for relpath in sorted(known & current):
             if par2.set_files(parity.set_folder(relpath), Path(relpath).name):
                 continue
-            if sha256_of(repo.full_path(relpath)) != stored[relpath]:
+            try:
+                current_hash = sha256_of(repo.full_path(relpath))
+            except FileNotFoundError:
+                continue   # gone: the removal step below handles it
+            if current_hash != stored[relpath]:
                 result.refused.append((relpath, "parity is gone and the file no longer matches its hash"))
                 continue
             manifest.remove_file(relpath)
-            _protect(parity, repo, manifest, relpath, redundancy)
-            result.rebuilt.append(relpath)
+            if _protect(parity, repo, manifest, relpath, redundancy) == VANISHED:
+                result.vanished.append(relpath)
+            else:
+                result.rebuilt.append(relpath)
 
         for relpath in sorted(current - known):
             reason = _protect(parity, repo, manifest, relpath, redundancy)
-            if reason:
+            if reason == VANISHED:
+                result.vanished.append(relpath)
+                parity.log("sync.log", f"skipped {relpath}: {VANISHED}")
+            elif reason:
                 result.refused.append((relpath, reason))
             else:
                 result.added.append(relpath)
@@ -274,13 +320,18 @@ def scan(parity, manifest, repo):
         if not source.is_file():
             result.missing.append(relpath)
             continue
+        try:
+            actual = sha256_of(source)
+        except FileNotFoundError:
+            result.missing.append(relpath)   # deleted between listing and hashing
+            continue
         result.checked += 1
         name = Path(relpath).name
         set_files = par2.set_files(parity.set_folder(relpath), name)
         if not set_files:
             result.unprotected.append(relpath)
 
-        if hash_is_right(repo, relpath, row["sha256"], sha256_of(source)):
+        if hash_is_right(repo, relpath, row["sha256"], actual):
             continue
 
         # Damaged: ask par2 if the set can fix it (only reads, never writes).
@@ -559,7 +610,13 @@ def status(parity_path):
     try:
         rows = {row["path"]: row for row in manifest.files()}
         current = repo.protected_files()
-        sizes = {p: repo.full_path(p).stat().st_size for p in current}
+        sizes = {}
+        for p in current:
+            try:
+                sizes[p] = repo.full_path(p).stat().st_size
+            except FileNotFoundError:
+                pass   # pruned while we looked
+        current = [p for p in current if p in sizes]
         covered = [p for p in current if p in rows]
         return Status(
             repo_path=str(repo.path),

@@ -3,6 +3,8 @@ and turn outcomes into exit codes that cron and scripts can act on."""
 
 import argparse
 import sys
+import traceback
+from pathlib import Path
 
 from restic_parity import __version__, commands
 from restic_parity.par2 import Par2Error
@@ -67,6 +69,8 @@ def run_sync(args):
 
 def print_sync(result):
     print(f"Added parity for {len(result.added)} file(s), removed {len(result.removed)}.")
+    if result.vanished:
+        print(f"Skipped {len(result.vanished)} file(s) that disappeared mid-sync (pruned?).")
     if result.rebuilt:
         print(f"Rebuilt missing parity for {len(result.rebuilt)} file(s).")
     if result.orphans_cleaned:
@@ -162,15 +166,43 @@ def run_status(args):
     return commands.EXIT_OK
 
 
+# Commands that take the parity folder's lock. status only reads and init
+# has no folder yet. wrap holds it for its whole verify -> restic -> sync.
+LOCKED_COMMANDS = {"sync", "verify", "repair", "wrap"}
+
+
+def record_crash(args):
+    """Write the full traceback to the parity folder's errors.log, if there
+    is one. Returns where it went, for the one-line message."""
+    folder = getattr(args, "parity", None)
+    if folder is None or not (Path(folder) / "logs").is_dir():
+        return None
+    log = Path(folder) / "logs" / "errors.log"
+    with open(log, "a") as f:
+        f.write(f"--- {commands.now_utc()} restic-parity {args.command}\n")
+        f.write(traceback.format_exc())
+    return log
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     handlers = {"init": run_init, "sync": run_sync, "verify": run_verify, "repair": run_repair,
                 "wrap": run_wrap, "status": run_status}
     try:
+        if args.command in LOCKED_COMMANDS:
+            with commands.parity_lock(args.parity):
+                return handlers[args.command](args)
         return handlers[args.command](args)
     except commands.ParityError as error:
         print(f"restic-parity: {error}", file=sys.stderr)
         return error.exit_code
     except Par2Error as error:
         print(f"restic-parity: {error}", file=sys.stderr)
-        return commands.EXIT_TOOL_FAILED
+        return commands.EXIT_INTERNAL
+    except Exception as error:
+        # Anything unexpected (a disk I/O error, a bug) exits 70, never 1:
+        # 1 means "your data is corrupt", and a crash must not cry wolf.
+        log = record_crash(args)
+        where = f"; details in {log}" if log else ""
+        print(f"restic-parity: unexpected error: {error}{where}", file=sys.stderr)
+        return commands.EXIT_INTERNAL

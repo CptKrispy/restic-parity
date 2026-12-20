@@ -72,7 +72,8 @@ Said plainly, because a backup tool that oversells itself is worse than none:
 
 ## Install
 
-Needs Linux, Python 3.11+, `par2` (par2cmdline) and, of course, restic.
+Needs Linux, Python 3.11+, `par2` (par2cmdline; tested with 1.1.1 and 2.0.0)
+and, of course, restic. CI runs the tests on Python 3.11 to 3.15.
 
 ```sh
 sudo pacman -S par2cmdline restic          # Arch

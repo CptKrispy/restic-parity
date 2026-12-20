@@ -87,7 +87,7 @@ readable and commented (explain *why*, not *what*), and walk through each diff.
   together.
 
 ## Phases
-Phases 1-8 are done; see `git log`.
+Phases 1-9 are done; see `git log`. Published at github.com/CptKrispy/restic-parity.
 
 1. Test harness: throwaway repo, generated sample data, a seeded corrupt helper.
    Show `restic check --read-data` failing after corruption.

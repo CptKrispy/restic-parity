@@ -8,6 +8,7 @@ import traceback
 from pathlib import Path
 
 from restic_parity import __version__, commands, prometheus
+from restic_parity import par2
 from restic_parity.par2 import Par2Error
 
 
@@ -298,6 +299,10 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     handlers = {"init": run_init, "sync": run_sync, "verify": run_verify, "repair": run_repair,
                 "wrap": run_wrap, "status": run_status}
+    try:
+        par2.thread_args()   # a bad RESTIC_PARITY_PAR2_THREADS is a usage error, caught up front
+    except ValueError as error:
+        return report_error(args, str(error), commands.EXIT_USAGE)
     try:
         if args.command in LOCKED_COMMANDS:
             with commands.parity_lock(args.parity):

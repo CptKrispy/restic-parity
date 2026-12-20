@@ -71,6 +71,8 @@ readable and commented (explain *why*, not *what*), and walk through each diff.
   par2 set and a config copy in quarantine (enough to undo accepted rot).
 - `status --prometheus FILE` writes node_exporter textfile metrics atomically;
   verify metrics are absent, not zero, until verify has run.
+- `RESTIC_PARITY_PAR2_THREADS=N` passes -tN to par2 (unset: par2's default, all
+  CPUs). tests/run_all.py sets 1, since it already runs files in parallel.
 - restic-parity holds an flock on `parity/restic-parity.lock` for sync, verify,
   repair and wrap; usage errors exit 64 (argparse's default 2 is taken).
 

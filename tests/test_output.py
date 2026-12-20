@@ -125,5 +125,23 @@ class TestUsageAndExtras(OutputTestCase):
         self.assertIn("Staging:     left by a failed repair, for inspection: 20260101T000000Z-dead", out)
 
 
+
+class TestPar2Threads(unittest.TestCase):
+    def test_threads_setting_reaches_par2(self):
+        from unittest import mock
+        from restic_parity import par2
+        with mock.patch.dict("os.environ", {par2.THREADS_ENV: "2"}):
+            self.assertEqual(par2.thread_args(), ["-t2"])
+        with mock.patch.dict("os.environ", {par2.THREADS_ENV: ""}):
+            self.assertEqual(par2.thread_args(), [])   # unset: par2's own default
+
+    def test_bad_threads_setting_is_a_usage_error(self):
+        from unittest import mock
+        from restic_parity import par2
+        with mock.patch.dict("os.environ", {par2.THREADS_ENV: "lots"}):
+            code, _, err = run_cli("status", "--parity", "/nonexistent")
+        self.assertEqual(code, 64)
+        self.assertIn(par2.THREADS_ENV, err)
+
 if __name__ == "__main__":
     unittest.main()

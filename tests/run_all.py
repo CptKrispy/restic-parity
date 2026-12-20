@@ -27,10 +27,13 @@ def run_file(test_file):
     started = time.monotonic()
     # Own process group, so a timeout can stop the tests *and* any restic or
     # par2 they started (those would otherwise keep the output pipe open).
+    # Files already run side by side, one per CPU; par2 grabbing every CPU
+    # as well made CI (4 CPUs) 10-25x slower than running one file alone.
+    env = dict(os.environ, RESTIC_PARITY_PAR2_THREADS="1")
     process = subprocess.Popen(
         [sys.executable, "-m", "unittest", "discover", "-v", "-s", "tests", "-p", test_file.name],
         cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, start_new_session=True,
+        text=True, start_new_session=True, env=env,
     )
     try:
         output, _ = process.communicate(timeout=TIMEOUT_SECONDS)

@@ -153,7 +153,9 @@ P=/srv/restic-parity
 ```
 
 restic reads its password from the environment as usual; restic-parity never
-reads it. If two jobs overlap, the later one exits 75 ("try later") rather
+reads it. par2 uses every CPU by default. On a shared server, set
+`RESTIC_PARITY_PAR2_THREADS=1` (or 2) in the crontab: building parity takes
+longer but uses less than half the total CPU time. If two jobs overlap, the later one exits 75 ("try later") rather
 than racing.
 
 The same nightly backup as a systemd service and timer:

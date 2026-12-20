@@ -7,6 +7,7 @@ and corrupt() enforces that in code rather than trusting the caller.
 
 import contextlib
 import io
+import json
 import os
 import random
 import secrets
@@ -235,3 +236,14 @@ def compare_trees(left, right):
         elif a.is_file() and sha256_of(a) != sha256_of(b):
             problems.append(f"content differs: {rel}")
     return problems
+
+
+def events(test_repo, command=None, event=None):
+    """The parity folder's event log (logs/events.jsonl) as a list of dicts,
+    optionally only one command's or one kind of event."""
+    path = test_repo.parity / "logs" / "events.jsonl"
+    if not path.exists():
+        return []
+    found = [json.loads(line) for line in path.read_text().splitlines()]
+    return [e for e in found if (command is None or e["command"] == command)
+            and (event is None or e["event"] == event)]

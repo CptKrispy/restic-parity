@@ -3,7 +3,7 @@
 import unittest
 from unittest import mock
 
-from harness import TestRepo, corrupt, make_sample_data, repo_fingerprint, run_cli, sha256_of
+from harness import TestRepo, corrupt, events, make_sample_data, repo_fingerprint, run_cli, sha256_of
 from restic_parity import par2
 
 REAL_PAR2_REPAIR = par2.repair
@@ -80,7 +80,8 @@ class TestRepair(RepairTestCase):
         self.assertEqual(sha256_of(kept), damaged_hash)
         self.assertTrue(self.folder_is_empty("staging"))
         self.assertFalse(list(self.repo.repo.rglob("*.restic-parity-tmp")))
-        self.assertIn(f"repaired {self.rel}", (self.repo.parity / "logs" / "repair.log").read_text())
+        [repaired] = events(self.repo, "repair", "repaired")
+        self.assertEqual(repaired["path"], self.rel)
 
         code, _, err = run_cli("verify", "--parity", self.repo.parity)
         self.assertEqual(code, 0, err)
@@ -170,7 +171,8 @@ class TestRepairGuards(RepairTestCase):
         self.assertEqual(code, 75)
         self.assertEqual(sha256_of(self.pack), damaged_hash)
         self.assertTrue(self.folder_is_empty("quarantine"))
-        self.assertIn("repo locked", (self.repo.parity / "logs" / "repair.log").read_text())
+        [stopped] = events(self.repo, "repair", "stopped")
+        self.assertEqual(stopped["reason"], "repo locked")
 
 
 if __name__ == "__main__":

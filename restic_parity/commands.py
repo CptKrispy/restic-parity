@@ -3,7 +3,9 @@ this module does the work and raises ParityError when it has to stop."""
 
 import contextlib
 import fcntl
+import json
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -60,9 +62,13 @@ class ParityDir:
         repo's layout: data/ab/ab12... -> par2/data/ab/."""
         return (self.par2_root / relpath).parent
 
-    def log(self, name, line):
-        with open(self.logs / name, "a") as f:
-            f.write(f"{now_utc()} {line}\n")
+    def event(self, command, event, **fields):
+        """Append one event to logs/events.jsonl: one JSON object per line,
+        so scripts, jq and agents can read the history without parsing prose.
+        Read it with:  jq . logs/events.jsonl"""
+        record = {"time": now_utc(), "command": command, "event": event, **fields}
+        with open(self.logs / "events.jsonl", "a") as f:
+            f.write(json.dumps(record) + "\n")
 
 
 def hash_is_right(repo, relpath, stored_hash, actual_hash):
@@ -280,7 +286,7 @@ def sync(parity_path):
             reason = _protect(parity, repo, manifest, relpath, redundancy)
             if reason == VANISHED:
                 result.vanished.append(relpath)
-                parity.log("sync.log", f"skipped {relpath}: {VANISHED}")
+                parity.event("sync", "vanished", path=relpath)
             elif reason:
                 result.refused.append((relpath, reason))
             else:
@@ -294,16 +300,16 @@ def sync(parity_path):
                 file.unlink()
             manifest.remove_file(relpath)
             result.removed.append(relpath)
-            parity.log("sync.log", f"removed parity for {relpath} (file no longer in repo)")
+            parity.event("sync", "removed", path=relpath, reason="no longer in the repo")
 
         _remove_empty_folders(parity.par2_root)
         manifest.set_setting("last_sync", now_utc())
         manifest.backup_to(parity.manifest_backup)
-        parity.log("sync.log", f"sync: added {len(result.added)}, removed {len(result.removed)}, "
-                               f"rebuilt {len(result.rebuilt)}, refused {len(result.refused)}, "
-                               f"orphans cleaned {result.orphans_cleaned}")
         for relpath, reason in result.refused:
-            parity.log("sync.log", f"refused {relpath}: {reason}")
+            parity.event("sync", "refused", path=relpath, reason=reason)
+        parity.event("sync", "done", added=len(result.added), removed=len(result.removed),
+                     rebuilt=len(result.rebuilt), refused=len(result.refused),
+                     vanished=len(result.vanished), orphans_cleaned=result.orphans_cleaned)
         return result
     finally:
         manifest.close()
@@ -316,6 +322,15 @@ class VerifyResult:
     corrupt: list = field(default_factory=list)       # (path, par2 verdict)
     unprotected: list = field(default_factory=list)   # in the manifest, par2 set gone
     pending: list = field(default_factory=list)       # in the repo, never synced
+
+    def problems(self):
+        """Every problem as {path, problem, detail}: the form --json and the
+        event log share."""
+        found = [{"path": p, "problem": "missing", "detail": "gone from the repo"} for p in self.missing]
+        found += [{"path": p, "problem": "corrupt", "detail": verdict} for p, verdict in self.corrupt]
+        found += [{"path": p, "problem": "unprotected", "detail": "par2 set is gone"} for p in self.unprotected]
+        found += [{"path": p, "problem": "pending", "detail": "no parity yet"} for p in self.pending]
+        return found
 
     def exit_code(self):
         """The worst problem wins: gone for good, then damaged, then
@@ -372,7 +387,7 @@ def scan(parity, manifest, repo):
 
 def verify(parity_path):
     """Hash every protected file and compare. Writes nothing except one
-    line to logs/verify.log."""
+    event to logs/events.jsonl."""
     par2.require_par2()
     parity, manifest, repo = open_parity(parity_path)
     try:
@@ -382,9 +397,8 @@ def verify(parity_path):
             raise manifest_damaged(parity, problem)
         result = scan(parity, manifest, repo)
 
-        parity.log("verify.log", f"verify: checked {result.checked}, corrupt {len(result.corrupt)}, "
-                                 f"missing {len(result.missing)}, unprotected {len(result.unprotected)}, "
-                                 f"pending {len(result.pending)}, exit {result.exit_code()}")
+        parity.event("verify", "done", checked=result.checked, exit_code=result.exit_code(),
+                     problems=result.problems())
         return result
     finally:
         manifest.close()
@@ -409,14 +423,13 @@ class RepairResult:
 
 
 def _new_run_id(parity):
-    """A UTC timestamp naming this run's staging and quarantine folders.
-    Two runs in the same second get -2, -3...: quarantine is never reused."""
-    base = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_id, n = base, 1
-    while (parity.staging / run_id).exists() or (parity.quarantine / run_id).exists():
-        n += 1
-        run_id = f"{base}-{n}"
-    return run_id
+    """Names this run's staging and quarantine folders, and ties its log
+    events together: a UTC timestamp plus 4 random hex characters, so two
+    runs in the same second still differ. Quarantine is never reused."""
+    while True:
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(2)
+        if not (parity.staging / run_id).exists() and not (parity.quarantine / run_id).exists():
+            return run_id
 
 
 def _fsync(path):
@@ -512,20 +525,20 @@ def repair(parity_path, apply=False):
                 try:
                     reason = _swap_in(parity, repo, relpath, stored[relpath], fixed, damaged_hash, result.run_id)
                 except ParityError:
-                    parity.log("repair.log", f"repair {result.run_id}: stopped before {relpath}: repo locked")
+                    parity.event("repair", "stopped", run_id=result.run_id, path=relpath, reason="repo locked")
                     raise
                 if reason:
                     result.failed.append((relpath, reason))
                 else:
                     result.repaired.append(relpath)
-                    parity.log("repair.log", f"repair {result.run_id}: repaired {relpath} "
-                                             f"(original in quarantine/{result.run_id}/{relpath})")
+                    parity.event("repair", "repaired", run_id=result.run_id, path=relpath,
+                                 quarantined=f"quarantine/{result.run_id}/{relpath}")
 
         for relpath, reason in result.failed:
-            parity.log("repair.log", f"repair {result.run_id} ({mode}): could not repair {relpath}: {reason}")
-        parity.log("repair.log", f"repair {result.run_id} ({mode}): repaired {len(result.repaired)}, "
-                                 f"would repair {len(result.would_repair)}, failed {len(result.failed)}, "
-                                 f"missing {len(result.missing)}, exit {result.exit_code()}")
+            parity.event("repair", "failed", run_id=result.run_id, mode=mode, path=relpath, reason=reason)
+        parity.event("repair", "done", run_id=result.run_id, mode=mode, repaired=len(result.repaired),
+                     would_repair=len(result.would_repair), failed=len(result.failed),
+                     missing=len(result.missing), exit_code=result.exit_code())
 
         # A dry run never keeps its staged copies. An applied run keeps them
         # only when something failed, for a human to look at.
@@ -565,14 +578,16 @@ class WrapResult:
         return EXIT_REFUSED if self.synced.refused else EXIT_OK
 
 
-def wrap(parity_path, command, skip_verify=False, after_verify=None):
+def wrap(parity_path, command, skip_verify=False, after_verify=None, command_stdout=None):
     """verify, then run a restic command, then sync: the safe order, every
     time. restic reads its own password from the environment; this tool
     never sees it.
 
     after_verify: optional function called with verify's result as soon as
     it exists, before restic runs, so the caller can show it in order (and
-    show it at all when wrap refuses)."""
+    show it at all when wrap refuses).
+    command_stdout: where restic's output goes (None = our stdout). --json
+    passes stderr, so stdout carries nothing but the JSON."""
     parity, manifest, repo = open_parity(parity_path)
     manifest.close()   # verify and sync open their own
 
@@ -588,21 +603,20 @@ def wrap(parity_path, command, skip_verify=False, after_verify=None):
 
     result = WrapResult()
     if skip_verify:
-        parity.log("wrap.log", f"wrap: verify skipped; running: {' '.join(command)}")
+        parity.event("wrap", "verify_skipped", restic_command=command)
     else:
         result.verified = verify(parity_path)   # refuses a locked repo (75)
         if after_verify is not None:
             after_verify(result.verified)
         if result.verified.exit_code() in (EXIT_CORRUPT, EXIT_MISSING):
-            parity.log("wrap.log", f"wrap: refused to run {' '.join(command)}: verify exit "
-                                   f"{result.verified.exit_code()}")
+            parity.event("wrap", "refused", restic_command=command, verify_exit_code=result.verified.exit_code())
             # Pruning a damaged repo can turn bad packs into lost data.
             raise ParityError("verify found damage: run 'restic-parity repair' before this command",
                               EXIT_NEEDS_REPAIR)
 
     # restic's output goes straight to the terminal or log, as if run by hand.
-    result.command_code = subprocess.run(command).returncode
-    parity.log("wrap.log", f"wrap: {' '.join(command)} exited {result.command_code}")
+    result.command_code = subprocess.run(command, stdout=command_stdout).returncode
+    parity.event("wrap", "command_done", restic_command=command, exit_code=result.command_code)
 
     # Sync even if restic failed: a half-done prune can still leave new
     # files, and sync is safe to rerun.
@@ -610,8 +624,8 @@ def wrap(parity_path, command, skip_verify=False, after_verify=None):
         result.synced = sync(parity_path)
     except ParityError as error:
         result.sync_error = error
-    parity.log("wrap.log", f"wrap: sync {'failed: ' + str(result.sync_error) if result.sync_error else 'done'}, "
-                           f"exit {result.exit_code()}")
+    parity.event("wrap", "done", sync_error=str(result.sync_error) if result.sync_error else None,
+                 exit_code=result.exit_code())
     return result
 
 
@@ -627,6 +641,9 @@ class Status:
     pending: list       # in the repo, no parity yet
     missing: list       # in the manifest, gone from the repo
     last_sync: str
+    quarantine_runs: int        # repairs whose damaged originals are kept
+    quarantine_bytes: int
+    staging_leftovers: list     # run folders a failed repair left for inspection
 
     def percent(self, part, whole):
         # An empty repo is trivially fully covered.
@@ -657,6 +674,9 @@ def status(parity_path):
             pending=[p for p in current if p not in rows],
             missing=sorted(set(rows) - set(current)),
             last_sync=manifest.get_setting("last_sync", "never"),
+            quarantine_runs=sum(1 for p in parity.quarantine.iterdir() if p.is_dir()),
+            quarantine_bytes=sum(f.stat().st_size for f in parity.quarantine.rglob("*") if f.is_file()),
+            staging_leftovers=sorted(p.name for p in parity.staging.iterdir()),
         )
     finally:
         manifest.close()

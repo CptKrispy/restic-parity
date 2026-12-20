@@ -58,6 +58,12 @@ readable and commented (explain *why*, not *what*), and walk through each diff.
   it logs every removal. `wrap` puts verify before the command, so an accident is
   reported (exit 3) before sync forgets it.
 - Repair stays manual (`--apply`) until real-world logs earn `--auto-repair`.
+- Output: `--json` on sync, verify, repair, wrap and status prints one object
+  (`schema_version`, `command`, `exit_code`, ...) on stdout; under `wrap --json`
+  restic's own output goes to stderr. History is `logs/events.jsonl` (one JSON
+  event per line, read with `jq`); tracebacks go to `logs/errors.log`.
+- restic-parity holds an flock on `parity/restic-parity.lock` for sync, verify,
+  repair and wrap; usage errors exit 64 (argparse's default 2 is taken).
 
 ## Working habits
 - After tests pass, break each new guard on purpose in a scratch copy (mutation

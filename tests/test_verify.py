@@ -3,7 +3,7 @@
 import shutil
 import unittest
 
-from harness import TestRepo, corrupt, make_sample_data, repo_fingerprint, run_cli
+from harness import TestRepo, corrupt, events, make_sample_data, repo_fingerprint, run_cli
 
 
 class VerifyTestCase(unittest.TestCase):
@@ -44,7 +44,7 @@ class TestVerify(VerifyTestCase):
         # Read-only means read-only: repo and parity (apart from the log) unchanged.
         self.assertEqual(repo_fingerprint(self.repo.repo), repo_before)
         self.assertEqual(repo_fingerprint(self.repo.parity, skip=("logs",)), parity_before)
-        self.assertIn("exit 0", (self.repo.parity / "logs" / "verify.log").read_text())
+        self.assertEqual(events(self.repo, "verify", "done")[-1]["exit_code"], 0)
 
     def test_small_damage_is_corrupt_and_repairable(self):
         pack = self.repo.data_packs()[0]

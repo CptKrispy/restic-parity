@@ -2,6 +2,7 @@
 and turn outcomes into exit codes that cron and scripts can act on."""
 
 import argparse
+import json
 import sys
 import traceback
 from pathlib import Path
@@ -17,13 +18,27 @@ def human_bytes(n):
         n /= 1024
 
 
+JSON_SCHEMA_VERSION = 1
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse exits 2 on a usage error, and 2 already means "files without
+    parity". A typo in a cron line must say "usage" (64), not "sync is behind"."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(commands.EXIT_USAGE, f"{self.prog}: error: {message}\n")
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="restic-parity",
         description="Add par2 recovery data to a restic repository.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    # parser_class: subcommands get the same exit-64 behavior.
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
+    json_help = "print one JSON object on stdout instead of text (for scripts and agents)"
 
     p = sub.add_parser("init", help="set up a parity folder for a repo")
     p.add_argument("--repo", required=True, help="path to the restic repository")
@@ -32,27 +47,49 @@ def build_parser():
 
     p = sub.add_parser("sync", help="add parity for new repo files, drop it for removed ones")
     p.add_argument("--parity", required=True)
+    p.add_argument("--json", action="store_true", help=json_help)
 
     p = sub.add_parser("verify", help="hash-check every protected file (exit codes for cron)")
     p.add_argument("--parity", required=True)
+    p.add_argument("--json", action="store_true", help=json_help)
 
     p = sub.add_parser("repair", help="rebuild damaged files from parity (dry run unless --apply)")
     p.add_argument("--parity", required=True)
     p.add_argument("--apply", action="store_true",
                    help="swap verified fixes into the repo (damaged originals go to quarantine)")
+    p.add_argument("--json", action="store_true", help=json_help)
 
     p = sub.add_parser("wrap", help="verify, run a restic command, then sync (the safe order)",
                        description="Example: restic-parity wrap --parity P -- restic -r REPO forget --prune")
     p.add_argument("--parity", required=True)
     p.add_argument("--skip-verify", action="store_true",
                    help="don't verify first (faster for nightly backups; never use it for prune)")
+    p.add_argument("--json", action="store_true", help=json_help + "; restic's own output goes to stderr")
     # Not "command": that name already holds which subcommand was chosen.
     p.add_argument("restic_command", nargs=argparse.REMAINDER, metavar="-- COMMAND",
                    help="the restic command line, after --")
 
     p = sub.add_parser("status", help="show coverage and parity size")
     p.add_argument("--parity", required=True)
+    p.add_argument("--json", action="store_true", help=json_help)
     return parser
+
+
+def emit_json(command, exit_code, **body):
+    """The one shape every --json answer has. schema_version lets the format
+    grow later without breaking whoever reads it."""
+    print(json.dumps({"schema_version": JSON_SCHEMA_VERSION, "command": command,
+                      "exit_code": exit_code, **body}, indent=2))
+
+
+def sync_json(result):
+    return {"added": result.added, "removed": result.removed, "rebuilt": result.rebuilt,
+            "vanished": result.vanished, "orphans_cleaned": result.orphans_cleaned,
+            "refused": [{"path": p, "reason": r} for p, r in result.refused]}
+
+
+def verify_json(result):
+    return {"checked": result.checked, "problems": result.problems()}
 
 
 def run_init(args):
@@ -63,8 +100,12 @@ def run_init(args):
 
 def run_sync(args):
     result = commands.sync(args.parity)
-    print_sync(result)
-    return commands.EXIT_REFUSED if result.refused else commands.EXIT_OK
+    code = commands.EXIT_REFUSED if result.refused else commands.EXIT_OK
+    if args.json:
+        emit_json("sync", code, **sync_json(result))
+    else:
+        print_sync(result)
+    return code
 
 
 def print_sync(result):
@@ -84,7 +125,10 @@ def print_sync(result):
 
 def run_verify(args):
     result = commands.verify(args.parity)
-    print_verify(result, args.parity)
+    if args.json:
+        emit_json("verify", result.exit_code(), **verify_json(result))
+    else:
+        print_verify(result, args.parity)
     return result.exit_code()
 
 
@@ -110,6 +154,11 @@ def print_verify(result, parity_path):
 
 def run_repair(args):
     result = commands.repair(args.parity, apply=args.apply)
+    if args.json:
+        emit_json("repair", result.exit_code(), applied=result.applied, run_id=result.run_id,
+                  repaired=result.repaired, would_repair=result.would_repair, missing=result.missing,
+                  failed=[{"path": p, "reason": r} for p, r in result.failed])
+        return result.exit_code()
     for relpath in result.repaired:
         print(f"REPAIRED      {relpath}")
     for relpath in result.would_repair:
@@ -130,6 +179,16 @@ def run_repair(args):
 
 
 def run_wrap(args):
+    if args.json:
+        # restic's output goes to stderr (fd 2) so stdout is pure JSON.
+        result = commands.wrap(args.parity, args.restic_command, skip_verify=args.skip_verify, command_stdout=2)
+        emit_json("wrap", result.exit_code(),
+                  verify=verify_json(result.verified) if result.verified else None,
+                  restic_exit_code=result.command_code,
+                  sync=sync_json(result.synced) if result.synced else None,
+                  sync_error=str(result.sync_error) if result.sync_error else None)
+        return result.exit_code()
+
     def show_verify(verified):
         print_verify(verified, args.parity)
         print("restic-parity: step 2/3 restic")
@@ -151,6 +210,14 @@ def run_wrap(args):
 
 def run_status(args):
     s = commands.status(args.parity)
+    if args.json:
+        emit_json("status", commands.EXIT_OK, repo=s.repo_path, redundancy=s.redundancy,
+                  files={"total": s.total_files, "covered": s.covered_files},
+                  bytes={"total": s.total_bytes, "covered": s.covered_bytes, "parity": s.parity_bytes},
+                  pending=s.pending, missing=s.missing, last_sync=s.last_sync,
+                  quarantine={"runs": s.quarantine_runs, "bytes": s.quarantine_bytes},
+                  staging_leftovers=s.staging_leftovers)
+        return commands.EXIT_OK
     print(f"Repo:        {s.repo_path}")
     print(f"Coverage:    {s.covered_files}/{s.total_files} files ({s.percent(s.covered_files, s.total_files):.1f}%), "
           f"{human_bytes(s.covered_bytes)}/{human_bytes(s.total_bytes)} "
@@ -163,6 +230,11 @@ def run_status(args):
         print(f"Pending:     {len(s.pending)} file(s) without parity (run sync)")
     if s.missing:
         print(f"Missing:     {len(s.missing)} protected file(s) no longer in the repo (pruned, or lost)")
+    if s.quarantine_runs:
+        print(f"Quarantine:  {s.quarantine_runs} repair run(s), {human_bytes(s.quarantine_bytes)} of damaged "
+              "originals (never deleted automatically)")
+    if s.staging_leftovers:
+        print(f"Staging:     left by a failed repair, for inspection: {', '.join(s.staging_leftovers)}")
     return commands.EXIT_OK
 
 
@@ -181,6 +253,9 @@ def record_crash(args):
     with open(log, "a") as f:
         f.write(f"--- {commands.now_utc()} restic-parity {args.command}\n")
         f.write(traceback.format_exc())
+    # A one-line pointer in the event log, so the history shows the crash too.
+    commands.ParityDir(folder).event(args.command, "internal_error", message=str(sys.exc_info()[1]),
+                                     details="logs/errors.log")
     return log
 
 
@@ -194,15 +269,19 @@ def main(argv=None):
                 return handlers[args.command](args)
         return handlers[args.command](args)
     except commands.ParityError as error:
-        print(f"restic-parity: {error}", file=sys.stderr)
-        return error.exit_code
+        return report_error(args, str(error), error.exit_code)
     except Par2Error as error:
-        print(f"restic-parity: {error}", file=sys.stderr)
-        return commands.EXIT_INTERNAL
+        return report_error(args, str(error), commands.EXIT_INTERNAL)
     except Exception as error:
         # Anything unexpected (a disk I/O error, a bug) exits 70, never 1:
         # 1 means "your data is corrupt", and a crash must not cry wolf.
         log = record_crash(args)
         where = f"; details in {log}" if log else ""
-        print(f"restic-parity: unexpected error: {error}{where}", file=sys.stderr)
-        return commands.EXIT_INTERNAL
+        return report_error(args, f"unexpected error: {error}{where}", commands.EXIT_INTERNAL)
+
+
+def report_error(args, message, exit_code):
+    print(f"restic-parity: {message}", file=sys.stderr)
+    if getattr(args, "json", False):
+        emit_json(args.command, exit_code, error=message)
+    return exit_code

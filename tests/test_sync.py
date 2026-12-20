@@ -2,7 +2,7 @@
 
 import unittest
 
-from harness import TestRepo, corrupt, make_sample_data, parity_files, repo_fingerprint, run_cli
+from harness import TestRepo, corrupt, events, make_sample_data, parity_files, repo_fingerprint, run_cli
 from restic_parity import par2
 
 
@@ -109,8 +109,8 @@ class TestSync(SyncTestCase):
         self.assertEqual(code, 0)
         self.assertIn("removed 1", out)
         self.assertFalse([f for f in parity_files(self.repo) if snapshot in f])
-        self.assertIn(f"removed parity for snapshots/{snapshot}",
-                      (self.repo.parity / "logs" / "sync.log").read_text())
+        removed = [e["path"] for e in events(self.repo, "sync", "removed")]
+        self.assertEqual(removed, [f"snapshots/{snapshot}"])
 
     def test_locked_repo_is_refused(self):
         self.init()

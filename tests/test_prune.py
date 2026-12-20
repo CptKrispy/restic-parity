@@ -6,8 +6,8 @@ import unittest
 from pathlib import PurePosixPath
 from unittest import mock
 
-from harness import (TestRepo, compare_trees, corrupt, make_sample_data, parity_files, repo_fingerprint,
-                     run_cli, test_password)
+from harness import (TestRepo, compare_trees, corrupt, events, make_sample_data, parity_files,
+                     repo_fingerprint, run_cli, test_password)
 from restic_parity import par2
 from restic_parity.manifest import Manifest
 from restic_parity.repo import Repo
@@ -17,34 +17,39 @@ def protected(test_repo):
     return set(Repo(test_repo.repo).protected_files())
 
 
+TEMPLATE = None
+
+
+def setUpModule():
+    """One template for every class in this file: two backups with files
+    deleted and added in between, synced after each (the nightly routine).
+    Nothing pruned yet. Built once; each test works on a clone."""
+    global TEMPLATE
+    t = TEMPLATE = TestRepo()
+    make_sample_data(t.source)
+    t.backup()
+    run_cli("init", "--repo", t.repo, "--parity", t.parity)
+    run_cli("sync", "--parity", t.parity)
+
+    # Delete four blobs (leaving their old packs partly unused) and add three.
+    for name in ("dir1/blob1.bin", "dir1/blob4.bin", "dir2/blob5.bin", "dir0/blob9.bin"):
+        (t.source / name).unlink()
+    rng = random.Random(99)
+    for i in range(3):
+        (t.source / f"new{i}.bin").write_bytes(rng.randbytes(700 * 1024))
+    t.backup()
+    code, _, err = run_cli("sync", "--parity", t.parity)
+    assert code == 0, err
+
+
+def tearDownModule():
+    TEMPLATE.cleanup()
+
+
 class PruneTestCase(unittest.TestCase):
-    """Template: two backups with files deleted and added in between,
-    synced after each (the nightly routine). Nothing pruned yet."""
-
-    @classmethod
-    def setUpClass(cls):
-        t = cls.template = TestRepo()
-        make_sample_data(t.source)
-        t.backup()
-        run_cli("init", "--repo", t.repo, "--parity", t.parity)
-        run_cli("sync", "--parity", t.parity)
-
-        # Delete four blobs (leaving their old packs partly unused) and add three.
-        for name in ("dir1/blob1.bin", "dir1/blob4.bin", "dir2/blob5.bin", "dir0/blob9.bin"):
-            (t.source / name).unlink()
-        rng = random.Random(99)
-        for i in range(3):
-            (t.source / f"new{i}.bin").write_bytes(rng.randbytes(700 * 1024))
-        t.backup()
-        code, _, err = run_cli("sync", "--parity", t.parity)
-        assert code == 0, err
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.template.cleanup()
-
     def setUp(self):
-        self.repo = self.template.clone()
+        self.template = TEMPLATE
+        self.repo = TEMPLATE.clone()
         self.addCleanup(self.repo.cleanup)
         # restic, run by wrap, reads the password from the environment.
         self.enterContext(mock.patch.dict(os.environ, {"RESTIC_PASSWORD": test_password()}))
@@ -90,9 +95,8 @@ class TestWrappedPrune(PruneTestCase):
         self.assertEqual(sets, after)
 
         # Every removal was logged, and no empty folders were left behind.
-        log = (self.repo.parity / "logs" / "sync.log").read_text()
-        for relpath in removed:
-            self.assertIn(f"removed parity for {relpath}", log)
+        logged = {e["path"] for e in events(self.repo, "sync", "removed")}
+        self.assertEqual(logged, removed)
         empty = [p for p in (self.repo.parity / "par2").rglob("*") if p.is_dir() and not any(p.iterdir())]
         self.assertEqual(empty, [])
 
@@ -155,17 +159,15 @@ class TestWrapSafetyChecks(PruneTestCase):
     def test_failed_restic_command_still_syncs(self):
         code, _, _ = self.wrap(*self.restic_command("backup", str(self.repo.root / "does-not-exist")))
         self.assertNotEqual(code, 0)   # restic's own exit code comes back
-        log = (self.repo.parity / "logs" / "wrap.log").read_text()
-        self.assertIn("sync done", log)
+        [done] = events(self.repo, "wrap", "done")
+        self.assertIsNone(done["sync_error"])   # sync ran, and worked
 
     def test_skip_verify_runs_even_with_damage(self):
         corrupt(self.repo.data_packs()[0], n_bytes=8, seed=4)
-        verify_log = self.repo.parity / "logs" / "verify.log"
-        lines_before = verify_log.read_text().count("\n") if verify_log.exists() else 0
+        verifies_before = len(events(self.repo, "verify"))
         code, _, err = self.wrap(*self.restic_command("list", "locks"), skip_verify=True)
         self.assertEqual(code, 0, err)
-        lines_after = verify_log.read_text().count("\n") if verify_log.exists() else 0
-        self.assertEqual(lines_after, lines_before)   # verify really didn't run
+        self.assertEqual(len(events(self.repo, "verify")), verifies_before)   # verify really didn't run
 
     def test_wrapped_backup_adds_parity(self):
         (self.repo.source / "tonight.bin").write_bytes(b"nightly " * 60000)
@@ -192,8 +194,8 @@ class TestWithoutWrap(PruneTestCase):
         code, out, _ = run_cli("sync", "--parity", self.repo.parity)
         self.assertEqual(code, 0)          # sync can't know the difference...
         self.assertIn("removed 1", out)
-        self.assertIn(f"removed parity for {rel}",   # ...but it leaves a trail
-                      (self.repo.parity / "logs" / "sync.log").read_text())
+        removed = [e["path"] for e in events(self.repo, "sync", "removed")]
+        self.assertEqual(removed, [rel])   # ...but it leaves a trail
 
 
 if __name__ == "__main__":

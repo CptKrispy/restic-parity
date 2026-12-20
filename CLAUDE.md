@@ -44,9 +44,11 @@ readable and commented (explain *why*, not *what*), and walk through each diff.
 - The tool never reads the restic password: it treats repo files as opaque blobs,
   and `wrap` leaves the password in the environment for restic.
 - Exit codes: 0 clean; 1 corrupt (sync: refused an already-corrupt file);
-  2 files without parity; 3 protected file missing; 64 usage; 65 wrap refused
-  (repair first); 70 internal/par2 failure; 75 repo locked. With several problems
-  the worst wins: 3 > 1 > 2. repair's code describes the repo after the run.
+  2 files without parity; 3 protected file missing; 4 manifest damaged (restore
+  manifest.db.bak); 64 usage; 65 wrap refused (repair first); 70 internal error
+  (never 1); 75 repo locked or another restic-parity running. With several
+  problems the worst wins: 4 > 3 > 1 > 2. repair's code describes the repo after
+  the run.
   `wrap` returns restic's own code if restic failed, else sync's.
 - Known limit: repairs damage *inside* a file, not a missing file. The README says so
   plainly and explains how this differs from `restic repair packs`.

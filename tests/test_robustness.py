@@ -3,12 +3,14 @@ mid-run."""
 
 import errno
 import fcntl
+import sqlite3
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from harness import TestRepo, make_sample_data, run_cli
 from restic_parity import commands
+from restic_parity.repo import Repo
 
 REAL_SHA256 = commands.sha256_of
 
@@ -91,6 +93,56 @@ class TestVanishingFiles(RobustnessTestCase):
         self.assertIn("disappeared mid-sync", out)
         self.assertFalse((self.repo.parity / "logs" / "errors.log").exists())
         self.assertFalse(list((self.repo.parity / "tmp").iterdir()))
+
+
+class TestManifestSafety(RobustnessTestCase):
+    def damage_manifest(self, offset_from_end=None):
+        """Overwrite 32 bytes of manifest.db: the header by default (SQLite
+        can't open it), or near the end (an index page: integrity_check sees it)."""
+        db = self.repo.parity / "manifest.db"
+        offset = 0 if offset_from_end is None else db.stat().st_size - offset_from_end
+        with open(db, "r+b") as f:
+            f.seek(offset)
+            f.write(b"\xde\xad\xbe\xef" * 8)
+
+    def test_sync_keeps_a_backup_that_checks_out(self):
+        backup = self.repo.parity / "manifest.db.bak"
+        self.assertTrue(backup.is_file())
+        conn = sqlite3.connect(backup)
+        self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        # One row per protected repo file, same as the live manifest.
+        protected = Repo(self.repo.repo).protected_files()
+        self.assertEqual(conn.execute("SELECT count(*) FROM files").fetchone()[0], len(protected))
+        conn.close()
+
+    def test_unreadable_manifest_exits_4_and_points_at_backup(self):
+        self.damage_manifest()
+        for command in ("verify", "sync", "repair"):
+            code, _, err = run_cli(command, "--parity", self.repo.parity)
+            self.assertEqual(code, 4, command)
+            self.assertIn("is damaged", err)
+            self.assertIn("manifest.db.bak", err)
+
+    def test_index_damage_is_caught_and_backup_survives(self):
+        backup = self.repo.parity / "manifest.db.bak"
+        good_copy = backup.read_bytes()
+        self.damage_manifest(offset_from_end=300)
+        self.assertEqual(run_cli("verify", "--parity", self.repo.parity)[0], 4)
+        # sync refuses too, so it can't overwrite the good backup.
+        self.assertEqual(run_cli("sync", "--parity", self.repo.parity)[0], 4)
+        self.assertEqual(backup.read_bytes(), good_copy)
+
+    def test_wrong_stored_hash_is_blamed_on_the_manifest(self):
+        # SQLite can't see this kind of damage; the file names can.
+        pack = self.repo.data_packs()[0]
+        rel = pack.relative_to(self.repo.repo).as_posix()
+        conn = sqlite3.connect(self.repo.parity / "manifest.db")
+        with conn:
+            conn.execute("UPDATE files SET sha256 = ? WHERE path = ?", ("0" * 64, rel))
+        conn.close()
+        code, _, err = run_cli("verify", "--parity", self.repo.parity)
+        self.assertEqual(code, 4)
+        self.assertIn(f"stored hash for {rel} is wrong; the file itself is fine", err)
 
 
 if __name__ == "__main__":

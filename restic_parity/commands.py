@@ -5,6 +5,7 @@ import contextlib
 import fcntl
 import os
 import shutil
+import sqlite3
 import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ EXIT_REFUSED = 1        # sync: a file was already corrupt before parity existed
 EXIT_CORRUPT = 1        # verify: a protected file fails its hash
 EXIT_PENDING = 2        # verify: files without parity (run sync)
 EXIT_MISSING = 3        # verify: a protected file is gone (can't be repaired)
+EXIT_MANIFEST_DAMAGED = 4   # the manifest can't be trusted: nothing else can either
 EXIT_NEEDS_REPAIR = 65   # wrap: verify found damage, command not run (EX_DATAERR)
 EXIT_USAGE = 64
 EXIT_INTERNAL = 70      # EX_SOFTWARE: the tool (or par2) broke; your data isn't the problem
@@ -43,6 +45,7 @@ class ParityDir:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.manifest_path = self.root / "manifest.db"
+        self.manifest_backup = self.root / "manifest.db.bak"
         self.par2_root = self.root / "par2"
         self.tmp = self.root / "tmp"
         self.staging = self.root / "staging"
@@ -129,13 +132,25 @@ def refuse_if_locked(repo):
                           EXIT_LOCKED)
 
 
+def manifest_damaged(parity, detail):
+    hint = (f" A copy from the last good sync is {parity.manifest_backup}."
+            if parity.manifest_backup.is_file() else " There is no backup copy yet.")
+    return ParityError(f"the manifest {parity.manifest_path} is damaged ({detail}).{hint}",
+                       EXIT_MANIFEST_DAMAGED)
+
+
 def open_parity(parity_path):
     """Open an existing parity folder and the repo it belongs to."""
     parity = ParityDir(parity_path)
     if not parity.manifest_path.is_file():
         raise ParityError(f"{parity.root} is not a restic-parity folder (run init first)")
     manifest = Manifest(parity.manifest_path)
-    repo = Repo(manifest.get_setting("repo_path"))
+    try:
+        repo_path = manifest.get_setting("repo_path")
+    except sqlite3.DatabaseError as error:
+        manifest.close()
+        raise manifest_damaged(parity, error)
+    repo = Repo(repo_path)
     if not repo.looks_like_restic():
         manifest.close()
         raise ParityError(f"the repo recorded at init ({repo.path}) is missing or isn't a restic repo")
@@ -227,6 +242,12 @@ def sync(parity_path):
     parity, manifest, repo = open_parity(parity_path)
     try:
         refuse_if_locked(repo)
+        # Check before writing anything: sync ends by refreshing
+        # manifest.db.bak, and a damaged manifest must never overwrite the
+        # last good copy.
+        problem = manifest.integrity_problem()
+        if problem:
+            raise manifest_damaged(parity, problem)
 
         result = SyncResult()
         known = manifest.paths()
@@ -277,6 +298,7 @@ def sync(parity_path):
 
         _remove_empty_folders(parity.par2_root)
         manifest.set_setting("last_sync", now_utc())
+        manifest.backup_to(parity.manifest_backup)
         parity.log("sync.log", f"sync: added {len(result.added)}, removed {len(result.removed)}, "
                                f"rebuilt {len(result.rebuilt)}, refused {len(result.refused)}, "
                                f"orphans cleaned {result.orphans_cleaned}")
@@ -333,6 +355,9 @@ def scan(parity, manifest, repo):
 
         if hash_is_right(repo, relpath, row["sha256"], actual):
             continue
+        if actual == repo.expected_hash(relpath):
+            # The file matches its own name; only the manifest disagrees.
+            raise manifest_damaged(parity, f"its stored hash for {relpath} is wrong; the file itself is fine")
 
         # Damaged: ask par2 if the set can fix it (only reads, never writes).
         if set_files:
@@ -352,6 +377,9 @@ def verify(parity_path):
     parity, manifest, repo = open_parity(parity_path)
     try:
         refuse_if_locked(repo)
+        problem = manifest.integrity_problem()
+        if problem:
+            raise manifest_damaged(parity, problem)
         result = scan(parity, manifest, repo)
 
         parity.log("verify.log", f"verify: checked {result.checked}, corrupt {len(result.corrupt)}, "

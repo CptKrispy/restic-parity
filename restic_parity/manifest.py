@@ -5,6 +5,7 @@ SQLite gives us transactions: a row is either fully written or not there at
 all, even if sync is killed halfway.
 """
 
+import os
 import sqlite3
 from datetime import datetime, timezone
 
@@ -42,6 +43,29 @@ class Manifest:
 
     # "with self.conn:" wraps each change in a transaction: commit on success,
     # roll back if anything inside raises.
+
+    def integrity_problem(self):
+        """SQLite's own consistency check. None if fine, else a description.
+        It can't see everything: SQLite pages carry no checksums, so a flipped
+        byte inside a row's text passes. verify cross-checks those against the
+        repo's file names."""
+        try:
+            messages = [row[0] for row in self.conn.execute("PRAGMA integrity_check")]
+        except sqlite3.DatabaseError as error:
+            return str(error)
+        return None if messages == ["ok"] else "; ".join(messages[:3])
+
+    def backup_to(self, path):
+        """Copy the database with SQLite's backup API (safe while it's open,
+        unlike copying the file), via a temp file so the old copy survives
+        until the new one is complete."""
+        temp = path.with_name(path.name + ".tmp")
+        destination = sqlite3.connect(temp)
+        try:
+            self.conn.backup(destination)
+        finally:
+            destination.close()
+        os.replace(temp, path)
 
     def get_setting(self, key, default=None):
         row = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()

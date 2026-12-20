@@ -21,7 +21,16 @@ CREATE TABLE IF NOT EXISTS files (
     parity_bytes INTEGER NOT NULL,   -- total size of its par2 files
     added_at     TEXT NOT NULL       -- UTC, ISO 8601
 );
+CREATE TABLE IF NOT EXISTS parity_files (
+    name      TEXT PRIMARY KEY,      -- under par2/, e.g. data/ab/ab12....vol000+200.par2
+    repo_path TEXT NOT NULL,         -- the repo file this par2 file protects
+    sha256    TEXT NOT NULL,         -- so verify --deep can check our own files too
+    size      INTEGER NOT NULL
+);
 """
+
+# Format 2 added parity_files. open_parity upgrades format 1 manifests.
+FORMAT_VERSION = 2
 
 
 def now_utc():
@@ -85,13 +94,32 @@ class Manifest:
     def files(self):
         return list(self.conn.execute("SELECT * FROM files ORDER BY path"))
 
-    def add_file(self, path, size, sha256, parity_bytes):
+    def add_file(self, path, size, sha256, parity_files):
+        """Record a protected file and its par2 files in one transaction.
+        parity_files: list of (name under par2/, sha256, size)."""
         with self.conn:
             self.conn.execute(
                 "INSERT INTO files (path, size, sha256, parity_bytes, added_at) VALUES (?, ?, ?, ?, ?)",
-                (path, size, sha256, parity_bytes, now_utc()),
+                (path, size, sha256, sum(size for _, _, size in parity_files), now_utc()),
             )
+            self.conn.executemany(
+                "INSERT INTO parity_files (name, repo_path, sha256, size) VALUES (?, ?, ?, ?)",
+                [(name, path, digest, size) for name, digest, size in parity_files],
+            )
+
+    def add_parity_files(self, path, parity_files):
+        """Only for the format 1 -> 2 upgrade: record existing par2 files."""
+        with self.conn:
+            self.conn.executemany(
+                "INSERT INTO parity_files (name, repo_path, sha256, size) VALUES (?, ?, ?, ?)",
+                [(name, path, digest, size) for name, digest, size in parity_files],
+            )
+
+    def parity_files_for(self, path):
+        return list(self.conn.execute(
+            "SELECT * FROM parity_files WHERE repo_path = ? ORDER BY name", (path,)))
 
     def remove_file(self, path):
         with self.conn:
+            self.conn.execute("DELETE FROM parity_files WHERE repo_path = ?", (path,))
             self.conn.execute("DELETE FROM files WHERE path = ?", (path,))

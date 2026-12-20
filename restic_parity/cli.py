@@ -47,10 +47,14 @@ def build_parser():
 
     p = sub.add_parser("sync", help="add parity for new repo files, drop it for removed ones")
     p.add_argument("--parity", required=True)
+    p.add_argument("--deep", action="store_true",
+                   help="also re-hash every par2 file and rebuild sets that fail (after verify --deep)")
     p.add_argument("--json", action="store_true", help=json_help)
 
     p = sub.add_parser("verify", help="hash-check every protected file (exit codes for cron)")
     p.add_argument("--parity", required=True)
+    p.add_argument("--deep", action="store_true",
+                   help="also check the par2 files themselves (about 12%% more reading; monthly is plenty)")
     p.add_argument("--json", action="store_true", help=json_help)
 
     p = sub.add_parser("repair", help="rebuild damaged files from parity (dry run unless --apply)")
@@ -99,7 +103,7 @@ def run_init(args):
 
 
 def run_sync(args):
-    result = commands.sync(args.parity)
+    result = commands.sync(args.parity, deep=args.deep)
     code = commands.EXIT_REFUSED if result.refused else commands.EXIT_OK
     if args.json:
         emit_json("sync", code, **sync_json(result))
@@ -124,7 +128,7 @@ def print_sync(result):
 
 
 def run_verify(args):
-    result = commands.verify(args.parity)
+    result = commands.verify(args.parity, deep=args.deep)
     if args.json:
         emit_json("verify", result.exit_code(), **verify_json(result))
     else:
@@ -144,9 +148,12 @@ def print_verify(result, parity_path):
         print(f"UNPROTECTED {relpath} (par2 set is gone: run sync)", file=sys.stderr)
     for relpath in result.pending:
         print(f"PENDING     {relpath} (no parity yet: run sync)", file=sys.stderr)
+    for relpath, detail in result.parity_damaged:
+        print(f"PARITY DAMAGED {relpath} ({detail}; the data is fine: run sync --deep)", file=sys.stderr)
 
     print(f"Checked {result.checked} file(s): {len(result.corrupt)} corrupt, {len(result.missing)} missing, "
-          f"{len(result.unprotected) + len(result.pending)} without parity.")
+          f"{len(result.unprotected) + len(result.pending)} without parity"
+          + (f", {len(result.parity_damaged)} with damaged parity." if result.parity_damaged else "."))
     if result.corrupt:
         print(f"Next: restic-parity repair --parity {parity_path}   (a dry run; add --apply to fix)",
               file=sys.stderr)

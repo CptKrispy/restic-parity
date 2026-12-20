@@ -14,10 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from restic_parity import par2
-from restic_parity.manifest import Manifest, now_utc
+from restic_parity.manifest import FORMAT_VERSION, Manifest, now_utc
 from restic_parity.repo import Repo, sha256_of
-
-FORMAT_VERSION = "1"
 
 # Exit codes (see CLAUDE.md). 64 and 75 come from the BSD sysexits
 # convention: 64 = "you used it wrong", 75 = "temporary, try again later".
@@ -145,17 +143,41 @@ def manifest_damaged(parity, detail):
                        EXIT_MANIFEST_DAMAGED)
 
 
-def open_parity(parity_path):
-    """Open an existing parity folder and the repo it belongs to."""
+def _upgrade_from_format_1(parity, manifest):
+    """Format 2 records each par2 file's hash. A format 1 manifest has none,
+    so hash the par2 files as they are now: the best available record for
+    files that were never recorded."""
+    manifest.create_schema()   # adds the parity_files table
+    rows = manifest.files()
+    for row in rows:
+        relpath = row["path"]
+        recorded = [(f.relative_to(parity.par2_root).as_posix(), sha256_of(f), f.stat().st_size)
+                    for f in par2.set_files(parity.set_folder(relpath), Path(relpath).name)]
+        manifest.add_parity_files(relpath, recorded)
+    manifest.set_setting("format_version", FORMAT_VERSION)
+    parity.event("upgrade", "manifest_upgraded", from_version=1, to_version=FORMAT_VERSION, files=len(rows))
+
+
+def open_parity(parity_path, upgrade=True):
+    """Open an existing parity folder and the repo it belongs to.
+    upgrade: allow a one-time format upgrade (writes the manifest, so only
+    commands holding the parity lock pass True)."""
     parity = ParityDir(parity_path)
     if not parity.manifest_path.is_file():
         raise ParityError(f"{parity.root} is not a restic-parity folder (run init first)")
     manifest = Manifest(parity.manifest_path)
     try:
         repo_path = manifest.get_setting("repo_path")
+        version = int(manifest.get_setting("format_version", "1"))
     except sqlite3.DatabaseError as error:
         manifest.close()
         raise manifest_damaged(parity, error)
+    if version > FORMAT_VERSION:
+        manifest.close()
+        raise ParityError(f"this parity folder was made by a newer restic-parity (format {version}); "
+                          "upgrade restic-parity")
+    if version == 1 and upgrade:
+        _upgrade_from_format_1(parity, manifest)
     repo = Repo(repo_path)
     if not repo.looks_like_restic():
         manifest.close()
@@ -234,16 +256,32 @@ def _protect(parity, repo, manifest, relpath, redundancy):
     # Then move it into place, and only then record it in the manifest.
     target = parity.set_folder(relpath)
     target.mkdir(parents=True, exist_ok=True)
-    parity_bytes = 0
+    recorded = []
     for file in par2.set_files(work, name):
-        parity_bytes += file.stat().st_size
-        file.rename(target / file.name)
+        placed = target / file.name
+        file.rename(placed)
+        recorded.append((placed.relative_to(parity.par2_root).as_posix(), sha256_of(placed),
+                         placed.stat().st_size))
     work.rmdir()
-    manifest.add_file(relpath, size, actual, parity_bytes)
+    manifest.add_file(relpath, size, actual, recorded)
     return None
 
 
-def sync(parity_path):
+def _set_damage(parity, manifest, relpath):
+    """verify --deep's check on our own files: does every par2 file recorded
+    for relpath still exist and match its recorded hash? Returns what's
+    wrong, or None."""
+    for row in manifest.parity_files_for(relpath):
+        path = parity.par2_root / row["name"]
+        if not path.is_file():
+            return f"{row['name']} is missing"
+        if sha256_of(path) != row["sha256"]:
+            return f"{row['name']} is damaged"
+    return None
+
+
+def sync(parity_path, deep=False):
+    """deep: also re-hash every par2 file and rebuild sets that fail."""
     par2.require_par2()
     parity, manifest, repo = open_parity(parity_path)
     try:
@@ -263,19 +301,23 @@ def sync(parity_path):
         current = set(repo.protected_files())
 
         # A manifest row whose par2 set has gone (deleted by hand, lost disk
-        # sector in the parity folder). Rebuild it, but only from a file that
-        # still matches the hash we recorded: never from rot.
+        # sector in the parity folder), or with --deep, whose par2 files fail
+        # their recorded hashes. Rebuild it, but only from a file that still
+        # matches the hash we recorded: never from rot.
         stored = {row["path"]: row["sha256"] for row in manifest.files()}
         for relpath in sorted(known & current):
-            if par2.set_files(parity.set_folder(relpath), Path(relpath).name):
+            existing = par2.set_files(parity.set_folder(relpath), Path(relpath).name)
+            if existing and not (deep and _set_damage(parity, manifest, relpath)):
                 continue
             try:
                 current_hash = sha256_of(repo.full_path(relpath))
             except FileNotFoundError:
                 continue   # gone: the removal step below handles it
             if current_hash != stored[relpath]:
-                result.refused.append((relpath, "parity is gone and the file no longer matches its hash"))
+                result.refused.append((relpath, "parity is gone or damaged and the file no longer matches its hash"))
                 continue
+            for file in existing:   # the damaged set goes; a fresh one replaces it
+                file.unlink()
             manifest.remove_file(relpath)
             if _protect(parity, repo, manifest, relpath, redundancy) == VANISHED:
                 result.vanished.append(relpath)
@@ -322,6 +364,7 @@ class VerifyResult:
     corrupt: list = field(default_factory=list)       # (path, par2 verdict)
     unprotected: list = field(default_factory=list)   # in the manifest, par2 set gone
     pending: list = field(default_factory=list)       # in the repo, never synced
+    parity_damaged: list = field(default_factory=list)   # --deep: (path, what's wrong with its par2 files)
 
     def problems(self):
         """Every problem as {path, problem, detail}: the form --json and the
@@ -330,6 +373,7 @@ class VerifyResult:
         found += [{"path": p, "problem": "corrupt", "detail": verdict} for p, verdict in self.corrupt]
         found += [{"path": p, "problem": "unprotected", "detail": "par2 set is gone"} for p in self.unprotected]
         found += [{"path": p, "problem": "pending", "detail": "no parity yet"} for p in self.pending]
+        found += [{"path": p, "problem": "parity_damaged", "detail": d} for p, d in self.parity_damaged]
         return found
 
     def exit_code(self):
@@ -339,14 +383,15 @@ class VerifyResult:
             return EXIT_MISSING
         if self.corrupt:
             return EXIT_CORRUPT
-        if self.unprotected or self.pending:
-            return EXIT_PENDING
+        if self.unprotected or self.pending or self.parity_damaged:
+            return EXIT_PENDING   # the data is fine; its parity needs a sync
         return EXIT_OK
 
 
-def scan(parity, manifest, repo):
+def scan(parity, manifest, repo, deep=False):
     """Hash every protected file and sort out what's wrong. Read-only.
-    Shared by verify and repair, so they can't disagree about 'corrupt'."""
+    Shared by verify and repair, so they can't disagree about 'corrupt'.
+    deep: also check each par2 file against its recorded hash."""
     result = VerifyResult()
     rows = manifest.files()
     current = set(repo.protected_files())
@@ -367,6 +412,10 @@ def scan(parity, manifest, repo):
         set_files = par2.set_files(parity.set_folder(relpath), name)
         if not set_files:
             result.unprotected.append(relpath)
+        elif deep:
+            damage = _set_damage(parity, manifest, relpath)
+            if damage:
+                result.parity_damaged.append((relpath, damage))
 
         if hash_is_right(repo, relpath, row["sha256"], actual):
             continue
@@ -385,7 +434,7 @@ def scan(parity, manifest, repo):
     return result
 
 
-def verify(parity_path):
+def verify(parity_path, deep=False):
     """Hash every protected file and compare. Writes nothing except one
     event to logs/events.jsonl."""
     par2.require_par2()
@@ -395,9 +444,9 @@ def verify(parity_path):
         problem = manifest.integrity_problem()
         if problem:
             raise manifest_damaged(parity, problem)
-        result = scan(parity, manifest, repo)
+        result = scan(parity, manifest, repo, deep=deep)
 
-        parity.event("verify", "done", checked=result.checked, exit_code=result.exit_code(),
+        parity.event("verify", "done", deep=deep, checked=result.checked, exit_code=result.exit_code(),
                      problems=result.problems())
         return result
     finally:
@@ -651,7 +700,7 @@ class Status:
 
 
 def status(parity_path):
-    parity, manifest, repo = open_parity(parity_path)
+    parity, manifest, repo = open_parity(parity_path, upgrade=False)   # status takes no lock
     try:
         rows = {row["path"]: row for row in manifest.files()}
         current = repo.protected_files()

@@ -2,12 +2,14 @@
 verify --subset, sync --accept-config and status --prometheus."""
 
 import json
+import shutil
 import sqlite3
+import subprocess
 import unittest
 from datetime import date
 from unittest import mock
 
-from harness import TestRepo, corrupt, events, make_sample_data, parity_files, run_cli
+from harness import TestRepo, corrupt, events, make_sample_data, parity_files, run_cli, sha256_of
 from restic_parity import commands
 from restic_parity.repo import Repo
 
@@ -167,6 +169,60 @@ class TestSubset(OperationsTestCase):
             with self.assertRaises(SystemExit) as stop:
                 self.cli("verify", "--subset", bad)
             self.assertEqual(stop.exception.code, 64, bad)
+
+
+class TestAcceptConfig(OperationsTestCase):
+    """restic 0.20 already creates the newest repo format, so there's no real
+    restic migrate to run here: the change to config is simulated."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = self.repo.repo / "config"
+        self.original_hash = sha256_of(self.config)
+
+    def migrate(self):
+        """Stand-in for restic migrate: every byte of config changes."""
+        corrupt(self.config, n_bytes=self.config.stat().st_size, seed=5)
+
+    def test_changed_config_gets_a_hint_then_is_accepted(self):
+        self.migrate()
+        code, _, err = self.cli("verify")
+        self.assertEqual(code, 1)
+        self.assertIn("--accept-config", err)
+
+        code, out, err = self.cli("sync", "--accept-config")
+        self.assertEqual(code, 0, err)
+        self.assertIn("Accepted the changed config", out)
+        self.assertEqual(self.cli("verify")[0], 0)
+
+        [accepted] = events(self.repo, "sync", "config_accepted")
+        self.assertEqual(accepted["old_sha256"], self.original_hash)
+        self.assertEqual(accepted["new_sha256"], sha256_of(self.config))
+
+    def test_rot_accepted_by_mistake_can_still_be_undone(self):
+        # The safety net is for this case: a few flipped bytes (rot) accepted
+        # as if they were a migration. The old par2 set plus the kept config
+        # rebuild the original. (After a real migrate, which rewrites the whole
+        # file, par2 can't rebuild the old one, and nothing needs to.)
+        corrupt(self.config, n_bytes=2, seed=6)
+        self.cli("sync", "--accept-config")
+        [accepted] = events(self.repo, "sync", "config_accepted")
+        kept = self.repo.parity / accepted["kept"]
+        work = self.repo.root / "rescue"
+        work.mkdir()
+        shutil.copy(kept / "config", work / "config")
+        (work / "config").chmod(0o600)
+        result = subprocess.run(["par2", "repair", "-q", "-q", "-B", str(work), str(kept / "par2" / "config.par2"),
+                                 str(work / "config")], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sha256_of(work / "config"), self.original_hash)
+
+    def test_unchanged_config_is_refused(self):
+        self.migrate()
+        self.cli("sync", "--accept-config")
+        code, _, err = self.cli("sync", "--accept-config")   # nothing new to accept
+        self.assertEqual(code, 64)
+        self.assertIn("hasn't changed", err)
 
 if __name__ == "__main__":
     unittest.main()

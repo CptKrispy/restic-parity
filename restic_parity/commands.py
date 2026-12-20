@@ -198,6 +198,7 @@ class SyncResult:
     refused: list = field(default_factory=list)   # (path, reason)
     rebuilt: list = field(default_factory=list)
     orphans_cleaned: int = 0
+    config_accepted: dict = None   # --accept-config: old/new hash and where the old parity went
 
 
 def _clean_leftovers(parity, known):
@@ -281,8 +282,38 @@ def _set_damage(parity, manifest, relpath):
     return None
 
 
-def sync(parity_path, deep=False):
-    """deep: also re-hash every par2 file and rebuild sets that fail."""
+def _accept_config(parity, repo, manifest, redundancy):
+    """After a deliberate config change (restic migrate): record the new hash
+    and build fresh parity. The tool can't confirm the change was meant
+    without the repo password, so first keep a way back: the old par2 set and
+    a copy of the current config go to quarantine/<run-id>/. If this was
+    really rot, par2 can still rebuild the original from those two."""
+    stored = {row["path"]: row["sha256"] for row in manifest.files()}
+    if "config" not in stored:
+        raise ParityError("config has no parity yet: run a plain sync first")
+    current = repo.full_path("config")
+    new_hash = sha256_of(current)
+    if new_hash == stored["config"]:
+        raise ParityError("config hasn't changed since it was protected: nothing to accept")
+
+    run_id = _new_run_id(parity)
+    keep = parity.quarantine / run_id
+    (keep / "par2").mkdir(parents=True)
+    for file in par2.set_files(parity.set_folder("config"), "config"):
+        file.rename(keep / "par2" / file.name)
+    shutil.copy2(current, keep / "config")
+
+    manifest.remove_file("config")
+    _protect(parity, repo, manifest, "config", redundancy)
+    accepted = {"old_sha256": stored["config"], "new_sha256": new_hash, "run_id": run_id,
+                "kept": f"quarantine/{run_id}/"}
+    parity.event("sync", "config_accepted", **accepted)
+    return accepted
+
+
+def sync(parity_path, deep=False, accept_config=False):
+    """deep: also re-hash every par2 file and rebuild sets that fail.
+    accept_config: record a deliberately changed config (see _accept_config)."""
     par2.require_par2()
     parity, manifest, repo = open_parity(parity_path)
     try:
@@ -295,10 +326,12 @@ def sync(parity_path, deep=False):
             raise manifest_damaged(parity, problem)
 
         result = SyncResult()
+        redundancy = int(manifest.get_setting("redundancy"))
+        if accept_config:
+            result.config_accepted = _accept_config(parity, repo, manifest, redundancy)
         known = manifest.paths()
         result.orphans_cleaned = _clean_leftovers(parity, known)
 
-        redundancy = int(manifest.get_setting("redundancy"))
         current = set(repo.protected_files())
 
         # A manifest row whose par2 set has gone (deleted by hand, lost disk

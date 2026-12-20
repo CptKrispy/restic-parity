@@ -57,6 +57,8 @@ def build_parser():
     p.add_argument("--parity", required=True)
     p.add_argument("--deep", action="store_true",
                    help="also re-hash every par2 file and rebuild sets that fail (after verify --deep)")
+    p.add_argument("--accept-config", action="store_true",
+                   help="after restic migrate: record the changed config (old parity kept in quarantine)")
     p.add_argument("--json", action="store_true", help=json_help)
 
     p = sub.add_parser("verify", help="hash-check every protected file (exit codes for cron)")
@@ -99,6 +101,7 @@ def emit_json(command, exit_code, **body):
 def sync_json(result):
     return {"added": result.added, "removed": result.removed, "rebuilt": result.rebuilt,
             "vanished": result.vanished, "orphans_cleaned": result.orphans_cleaned,
+            "config_accepted": result.config_accepted,
             "refused": [{"path": p, "reason": r} for p, r in result.refused]}
 
 
@@ -114,7 +117,7 @@ def run_init(args):
 
 
 def run_sync(args):
-    result = commands.sync(args.parity, deep=args.deep)
+    result = commands.sync(args.parity, deep=args.deep, accept_config=args.accept_config)
     code = commands.EXIT_REFUSED if result.refused else commands.EXIT_OK
     if args.json:
         emit_json("sync", code, **sync_json(result))
@@ -124,6 +127,9 @@ def run_sync(args):
 
 
 def print_sync(result):
+    if result.config_accepted:
+        print(f"Accepted the changed config. Its old parity and a copy of the current config are in "
+              f"{result.config_accepted['kept']}.")
     print(f"Added parity for {len(result.added)} file(s), removed {len(result.removed)}.")
     if result.vanished:
         print(f"Skipped {len(result.vanished)} file(s) that disappeared mid-sync (pruned?).")
@@ -166,6 +172,10 @@ def print_verify(result, parity_path):
     print(f"Checked {result.checked} file(s){where}: {len(result.corrupt)} corrupt, {len(result.missing)} missing, "
           f"{len(result.unprotected) + len(result.pending)} without parity"
           + (f", {len(result.parity_damaged)} with damaged parity." if result.parity_damaged else "."))
+    if any(relpath == "config" for relpath, _ in result.corrupt):
+        print("If you changed the repo on purpose (restic migrate), run "
+              f"restic-parity sync --parity {parity_path} --accept-config instead of repairing config.",
+              file=sys.stderr)
     if result.corrupt:
         print(f"Next: restic-parity repair --parity {parity_path}   (a dry run; add --apply to fix)",
               file=sys.stderr)

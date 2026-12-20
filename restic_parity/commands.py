@@ -61,6 +61,18 @@ class ParityDir:
         repo's layout: data/ab/ab12... -> par2/data/ab/."""
         return (self.par2_root / relpath).parent
 
+    def last_event(self, command, event):
+        """The newest event of one kind from logs/events.jsonl, or None."""
+        log = self.logs / "events.jsonl"
+        if not log.is_file():
+            return None
+        newest = None
+        for line in log.read_text().splitlines():
+            record = json.loads(line)
+            if record["command"] == command and record["event"] == event:
+                newest = record
+        return newest
+
     def event(self, command, event, **fields):
         """Append one event to logs/events.jsonl: one JSON object per line,
         so scripts, jq and agents can read the history without parsing prose.

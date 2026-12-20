@@ -2,6 +2,7 @@
 verify --subset, sync --accept-config and status --prometheus."""
 
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -223,6 +224,72 @@ class TestAcceptConfig(OperationsTestCase):
         code, _, err = self.cli("sync", "--accept-config")   # nothing new to accept
         self.assertEqual(code, 64)
         self.assertIn("hasn't changed", err)
+
+
+def parse_textfile(text):
+    """A small reader for the Prometheus text format: returns
+    {metric name: {labels string: value}}, and checks every metric has its
+    HELP and TYPE lines first, as node_exporter expects."""
+    sample = re.compile(r'^([a-z_]+)\{([^}]*)\} (-?[0-9.]+)$')
+    declared, metrics = set(), {}
+    for line in text.splitlines():
+        if line.startswith("# TYPE "):
+            declared.add(line.split()[2])
+        elif line.startswith("# HELP "):
+            continue
+        else:
+            match = sample.match(line)
+            assert match, f"not a valid sample line: {line!r}"
+            name, labels, value = match.groups()
+            assert name in declared, f"{name} used before its TYPE line"
+            metrics.setdefault(name, {})[labels] = float(value)
+    return metrics
+
+
+class TestPrometheus(OperationsTestCase):
+    def write_metrics(self):
+        prom = self.repo.root / "restic_parity.prom"
+        code, _, err = self.cli("status", "--prometheus", prom)
+        self.assertEqual(code, 0, err)
+        return prom, parse_textfile(prom.read_text())
+
+    def only(self, metrics, name):
+        [value] = metrics[name].values()
+        return value
+
+    def test_numbers_match_status_json(self):
+        _, metrics = self.write_metrics()
+        _, out, _ = self.cli("status", "--json")
+        answer = json.loads(out)
+        self.assertEqual(self.only(metrics, "restic_parity_files_total"), answer["files"]["total"])
+        self.assertEqual(self.only(metrics, "restic_parity_files_covered"), answer["files"]["covered"])
+        self.assertEqual(self.only(metrics, "restic_parity_parity_bytes"), answer["bytes"]["parity"])
+        self.assertIn("restic_parity_last_sync_timestamp_seconds", metrics)
+        # Every sample carries the parity folder as a label.
+        for samples in metrics.values():
+            for labels in samples:
+                self.assertIn(f'parity="{self.repo.parity.resolve()}"', labels)
+
+    def test_no_verify_metrics_before_the_first_verify(self):
+        # A missing series means "never verified"; a 0 would claim "clean".
+        _, metrics = self.write_metrics()
+        self.assertNotIn("restic_parity_last_verify_exit_code", metrics)
+        self.assertNotIn("restic_parity_verify_problems", metrics)
+
+    def test_verify_results_show_up(self):
+        corrupt(self.pack, n_bytes=4, seed=7)
+        self.cli("verify")
+        _, metrics = self.write_metrics()
+        self.assertEqual(self.only(metrics, "restic_parity_last_verify_exit_code"), 1)
+        problems = {re.search(r'problem="(\w+)"', k).group(1): v
+                    for k, v in metrics["restic_parity_verify_problems"].items()}
+        self.assertEqual(problems["corrupt"], 1)
+        self.assertEqual(problems["missing"], 0)
+
+    def test_written_atomically(self):
+        prom, _ = self.write_metrics()
+        leftovers = [p.name for p in prom.parent.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
 
 if __name__ == "__main__":
     unittest.main()

@@ -44,7 +44,7 @@ readable and commented (explain *why*, not *what*), and walk through each diff.
 - The tool never reads the restic password: it treats repo files as opaque blobs,
   and `wrap` leaves the password in the environment for restic.
 - Exit codes: 0 clean; 1 corrupt (sync: refused an already-corrupt file);
-  2 files without parity; 3 protected file missing; 4 manifest damaged (restore
+  2 files without parity or with damaged parity (--deep); 3 protected file missing; 4 manifest damaged (restore
   manifest.db.bak); 64 usage; 65 wrap refused (repair first); 70 internal error
   (never 1); 75 repo locked or another restic-parity running. With several
   problems the worst wins: 4 > 3 > 1 > 2. repair's code describes the repo after
@@ -62,6 +62,14 @@ readable and commented (explain *why*, not *what*), and walk through each diff.
   (`schema_version`, `command`, `exit_code`, ...) on stdout; under `wrap --json`
   restic's own output goes to stderr. History is `logs/events.jsonl` (one JSON
   event per line, read with `jq`); tracebacks go to `logs/errors.log`.
+- Manifest format 2 (phase 8) also records each par2 file's SHA-256, for
+  `verify --deep`; locked commands upgrade format 1 once, status never writes.
+- `verify --subset N/M` (or `auto/M`) hashes slice N only; a file's slice is its
+  hash name modulo M, fixed for life. Cheap checks still cover every file.
+- `sync --accept-config` records a deliberately changed config, keeping the old
+  par2 set and a config copy in quarantine (enough to undo accepted rot).
+- `status --prometheus FILE` writes node_exporter textfile metrics atomically;
+  verify metrics are absent, not zero, until verify has run.
 - restic-parity holds an flock on `parity/restic-parity.lock` for sync, verify,
   repair and wrap; usage errors exit 64 (argparse's default 2 is taken).
 
@@ -74,7 +82,7 @@ readable and commented (explain *why*, not *what*), and walk through each diff.
   approval tiers.
 
 ## Phases
-Phases 1-7 are done; see `git log`.
+Phases 1-8 are done; see `git log`.
 
 1. Test harness: throwaway repo, generated sample data, a seeded corrupt helper.
    Show `restic check --read-data` failing after corruption.

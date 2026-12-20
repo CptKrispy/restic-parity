@@ -7,7 +7,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from restic_parity import __version__, commands
+from restic_parity import __version__, commands, prometheus
 from restic_parity.par2 import Par2Error
 
 
@@ -87,6 +87,8 @@ def build_parser():
 
     p = sub.add_parser("status", help="show coverage and parity size")
     p.add_argument("--parity", required=True)
+    p.add_argument("--prometheus", metavar="FILE",
+                   help="also write metrics for node_exporter's textfile collector (FILE should end in .prom)")
     p.add_argument("--json", action="store_true", help=json_help)
     return parser
 
@@ -239,6 +241,10 @@ def run_wrap(args):
 
 def run_status(args):
     s = commands.status(args.parity)
+    if args.prometheus:
+        parity = commands.ParityDir(args.parity)
+        text = prometheus.render(s, parity.root, parity.last_event("verify", "done"))
+        prometheus.write_atomically(args.prometheus, text)
     if args.json:
         emit_json("status", commands.EXIT_OK, repo=s.repo_path, redundancy=s.redundancy,
                   files={"total": s.total_files, "covered": s.covered_files},

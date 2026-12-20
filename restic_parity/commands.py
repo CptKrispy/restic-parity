@@ -2,6 +2,7 @@
 this module does the work and raises ParityError when it has to stop."""
 
 import contextlib
+import hashlib
 import fcntl
 import json
 import os
@@ -10,12 +11,12 @@ import shutil
 import sqlite3
 import subprocess
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from restic_parity import par2
 from restic_parity.manifest import FORMAT_VERSION, Manifest, now_utc
-from restic_parity.repo import Repo, sha256_of
+from restic_parity.repo import HASH_NAME, Repo, sha256_of
 
 # Exit codes (see CLAUDE.md). 64 and 75 come from the BSD sysexits
 # convention: 64 = "you used it wrong", 75 = "temporary, try again later".
@@ -365,6 +366,7 @@ class VerifyResult:
     unprotected: list = field(default_factory=list)   # in the manifest, par2 set gone
     pending: list = field(default_factory=list)       # in the repo, never synced
     parity_damaged: list = field(default_factory=list)   # --deep: (path, what's wrong with its par2 files)
+    subset: tuple = None                              # (n, m) if only one slice was hashed
 
     def problems(self):
         """Every problem as {path, problem, detail}: the form --json and the
@@ -388,19 +390,53 @@ class VerifyResult:
         return EXIT_OK
 
 
-def scan(parity, manifest, repo, deep=False):
+def parse_subset(text, today=None):
+    """'N/M' -> (N, M); 'auto/M' picks N from the date, so a nightly cron
+    line can stay the same every night and still cover the repo every M days."""
+    try:
+        first, second = text.split("/")
+        m = int(second)
+        n = (today or date.today()).timetuple().tm_yday % m + 1 if first == "auto" else int(first)
+    except ValueError:
+        raise ValueError(f"--subset wants N/M or auto/M, like 3/7 (got {text!r})")
+    if not 1 <= n <= m:
+        raise ValueError(f"--subset {text}: N must be between 1 and M")
+    return n, m
+
+
+def in_slice(relpath, n, m):
+    """Is this file in slice n of m? Decided by its name alone (a content hash,
+    for every file but config), so a file stays in the same slice for life,
+    and slices come out evenly sized because SHA-256 output is uniform."""
+    name = Path(relpath).name
+    key = name if HASH_NAME.match(name) else hashlib.sha256(relpath.encode()).hexdigest()
+    return int(key, 16) % m == n - 1
+
+
+def scan(parity, manifest, repo, deep=False, subset=None):
     """Hash every protected file and sort out what's wrong. Read-only.
     Shared by verify and repair, so they can't disagree about 'corrupt'.
-    deep: also check each par2 file against its recorded hash."""
-    result = VerifyResult()
+    deep: also check each par2 file against its recorded hash.
+    subset: (n, m) to hash only slice n of m. The cheap checks (missing,
+    pending, unprotected) always cover every file."""
+    result = VerifyResult(subset=subset)
     rows = manifest.files()
     current = set(repo.protected_files())
 
     for row in rows:
         relpath = row["path"]
         source = repo.full_path(relpath)
+        # Cheap checks first, for every file: is it there, does it have parity?
         if not source.is_file():
             result.missing.append(relpath)
+            continue
+        name = Path(relpath).name
+        set_files = par2.set_files(parity.set_folder(relpath), name)
+        if not set_files:
+            result.unprotected.append(relpath)
+
+        # Then the expensive part (reading every byte), only for tonight's slice.
+        if subset and not in_slice(relpath, *subset):
             continue
         try:
             actual = sha256_of(source)
@@ -408,11 +444,7 @@ def scan(parity, manifest, repo, deep=False):
             result.missing.append(relpath)   # deleted between listing and hashing
             continue
         result.checked += 1
-        name = Path(relpath).name
-        set_files = par2.set_files(parity.set_folder(relpath), name)
-        if not set_files:
-            result.unprotected.append(relpath)
-        elif deep:
+        if set_files and deep:
             damage = _set_damage(parity, manifest, relpath)
             if damage:
                 result.parity_damaged.append((relpath, damage))
@@ -434,7 +466,7 @@ def scan(parity, manifest, repo, deep=False):
     return result
 
 
-def verify(parity_path, deep=False):
+def verify(parity_path, deep=False, subset=None):
     """Hash every protected file and compare. Writes nothing except one
     event to logs/events.jsonl."""
     par2.require_par2()
@@ -444,9 +476,10 @@ def verify(parity_path, deep=False):
         problem = manifest.integrity_problem()
         if problem:
             raise manifest_damaged(parity, problem)
-        result = scan(parity, manifest, repo, deep=deep)
+        result = scan(parity, manifest, repo, deep=deep, subset=subset)
 
-        parity.event("verify", "done", deep=deep, checked=result.checked, exit_code=result.exit_code(),
+        parity.event("verify", "done", deep=deep, subset=f"{subset[0]}/{subset[1]}" if subset else None,
+                     checked=result.checked, exit_code=result.exit_code(),
                      problems=result.problems())
         return result
     finally:

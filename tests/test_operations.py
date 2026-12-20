@@ -1,10 +1,15 @@
 """Phase 8: verify --deep / sync --deep, the format 1 -> 2 manifest upgrade,
 verify --subset, sync --accept-config and status --prometheus."""
 
+import json
 import sqlite3
 import unittest
+from datetime import date
+from unittest import mock
 
 from harness import TestRepo, corrupt, events, make_sample_data, parity_files, run_cli
+from restic_parity import commands
+from restic_parity.repo import Repo
 
 
 class OperationsTestCase(unittest.TestCase):
@@ -105,6 +110,63 @@ class TestFormatUpgrade(OperationsTestCase):
         self.assertEqual(code, 64)
         self.assertIn("newer restic-parity", err)
 
+
+
+class TestSubset(OperationsTestCase):
+    def slice_of(self, relpath, m):
+        return next(n for n in range(1, m + 1) if commands.in_slice(relpath, n, m))
+
+    def test_slices_cover_every_file_exactly_once(self):
+        files = Repo(self.repo.repo).protected_files()
+        for m in (2, 3, 7):
+            seen = []
+            for n in range(1, m + 1):
+                seen += [f for f in files if commands.in_slice(f, n, m)]
+            self.assertEqual(sorted(seen), sorted(files), f"m={m}")   # no file twice, none skipped
+
+    def test_checked_counts_add_up_to_the_whole_repo(self):
+        total = 0
+        for n in (1, 2, 3):
+            code, out, _ = self.cli("verify", "--subset", f"{n}/3", "--json")
+            self.assertEqual(code, 0)
+            answer = json.loads(out)
+            self.assertEqual(answer["subset"], f"{n}/3")
+            total += answer["checked"]
+        self.assertEqual(total, len(Repo(self.repo.repo).protected_files()))
+
+    def test_damage_is_found_only_in_its_own_slice(self):
+        corrupt(self.pack, n_bytes=4, seed=4)
+        home = self.slice_of(self.rel, 3)
+        for n in (1, 2, 3):
+            code, _, err = self.cli("verify", "--subset", f"{n}/3")
+            self.assertEqual(code, 1 if n == home else 0, f"slice {n}")
+            self.assertEqual("CORRUPT" in err, n == home)
+
+    def test_only_the_slice_is_read(self):
+        # The point of --subset is reading less. Count what gets hashed.
+        files = Repo(self.repo.repo).protected_files()
+        in_slice = {f for f in files if commands.in_slice(f, 2, 3)}
+        real = commands.sha256_of
+        with mock.patch("restic_parity.commands.sha256_of", side_effect=real) as hashed:
+            self.cli("verify", "--subset", "2/3")
+        read = {path.relative_to(self.repo.repo).as_posix() for (path,), _ in hashed.call_args_list}
+        self.assertEqual(read, in_slice)
+
+    def test_missing_files_are_found_by_every_slice(self):
+        self.pack.unlink()
+        for n in (1, 2, 3):
+            self.assertEqual(self.cli("verify", "--subset", f"{n}/3")[0], 3, f"slice {n}")
+
+    def test_auto_picks_the_slice_from_the_date(self):
+        # 2026-01-05 is day 5 of the year: 5 % 7 + 1 = 6.
+        self.assertEqual(commands.parse_subset("auto/7", today=date(2026, 1, 5)), (6, 7))
+        self.assertEqual(commands.parse_subset("3/7"), (3, 7))
+
+    def test_bad_subset_is_a_usage_error(self):
+        for bad in ("0/7", "8/7", "x/7", "7"):
+            with self.assertRaises(SystemExit) as stop:
+                self.cli("verify", "--subset", bad)
+            self.assertEqual(stop.exception.code, 64, bad)
 
 if __name__ == "__main__":
     unittest.main()

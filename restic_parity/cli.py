@@ -30,6 +30,14 @@ class Parser(argparse.ArgumentParser):
         self.exit(commands.EXIT_USAGE, f"{self.prog}: error: {message}\n")
 
 
+def subset_arg(text):
+    """argparse type for --subset: a bad value becomes a usage error (64)."""
+    try:
+        return commands.parse_subset(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error))
+
+
 def build_parser():
     parser = Parser(
         prog="restic-parity",
@@ -55,6 +63,8 @@ def build_parser():
     p.add_argument("--parity", required=True)
     p.add_argument("--deep", action="store_true",
                    help="also check the par2 files themselves (about 12%% more reading; monthly is plenty)")
+    p.add_argument("--subset", type=subset_arg, metavar="N/M",
+                   help="hash only slice N of M (auto/M picks by date: the whole repo every M nights)")
     p.add_argument("--json", action="store_true", help=json_help)
 
     p = sub.add_parser("repair", help="rebuild damaged files from parity (dry run unless --apply)")
@@ -93,7 +103,8 @@ def sync_json(result):
 
 
 def verify_json(result):
-    return {"checked": result.checked, "problems": result.problems()}
+    subset = f"{result.subset[0]}/{result.subset[1]}" if result.subset else None
+    return {"checked": result.checked, "subset": subset, "problems": result.problems()}
 
 
 def run_init(args):
@@ -128,7 +139,7 @@ def print_sync(result):
 
 
 def run_verify(args):
-    result = commands.verify(args.parity, deep=args.deep)
+    result = commands.verify(args.parity, deep=args.deep, subset=args.subset)
     if args.json:
         emit_json("verify", result.exit_code(), **verify_json(result))
     else:
@@ -151,7 +162,8 @@ def print_verify(result, parity_path):
     for relpath, detail in result.parity_damaged:
         print(f"PARITY DAMAGED {relpath} ({detail}; the data is fine: run sync --deep)", file=sys.stderr)
 
-    print(f"Checked {result.checked} file(s): {len(result.corrupt)} corrupt, {len(result.missing)} missing, "
+    where = f" (slice {result.subset[0]}/{result.subset[1]})" if result.subset else ""
+    print(f"Checked {result.checked} file(s){where}: {len(result.corrupt)} corrupt, {len(result.missing)} missing, "
           f"{len(result.unprotected) + len(result.pending)} without parity"
           + (f", {len(result.parity_damaged)} with damaged parity." if result.parity_damaged else "."))
     if result.corrupt:

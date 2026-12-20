@@ -1,0 +1,40 @@
+name: Bug report
+description: Something went wrong, or the tool did something it shouldn't have.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Before pasting anything: replace your paths, hostnames and usernames** (for example with `/srv/repo`, `/srv/parity`).
+        Never paste a restic password or key. restic-parity never needs them, and neither does a bug report.
+        If repository data could be at risk, say so in the first line.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Commands you ran, with their exit codes
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: "Output of: restic-parity --version; restic version; par2 --version | head -1; python3 --version"
+    validations:
+      required: true
+  - type: textarea
+    id: status
+    attributes:
+      label: Output of `restic-parity status --json` and `restic-parity verify --json`
+      render: json
+  - type: textarea
+    id: events
+    attributes:
+      label: The last 20 lines of `logs/events.jsonl`, and `logs/errors.log` for exit 70
+      render: json

@@ -1,0 +1,16 @@
+name: Feature request
+description: An idea for restic-parity.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would it solve?
+      description: Describe the situation first; a proposed design is welcome but optional.
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Does it touch the repository or any of the safety rules?
+      description: See "Safety design" in the README. Anything that writes to the repo or deletes data needs a strong case.

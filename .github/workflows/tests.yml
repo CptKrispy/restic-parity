@@ -1,0 +1,45 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+# Read-only token: the tests need nothing else.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false   # see every Python version's result, not just the first failure
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      # Actions are pinned to commit SHAs (tag in the comment): a tag can be
+      # moved to different code, a commit can't.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+
+      # par2 from Ubuntu on purpose: its version differs from the one the
+      # tool was developed on, so CI checks par2's exit codes still hold.
+      - name: Install par2
+        run: sudo apt-get update && sudo apt-get install -y par2
+
+      # restic pinned to the release the tests were written against
+      # (Ubuntu's package is older than the `latest:/path` restore the
+      # tests use), checked against the published SHA-256.
+      - name: Install restic 0.20.0
+        run: |
+          curl -fsSL -o restic.bz2 https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_linux_amd64.bz2
+          echo "0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7  restic.bz2" | sha256sum -c -
+          bunzip2 restic.bz2
+          sudo install -m 0755 restic /usr/local/bin/restic
+
+      - name: Versions
+        run: python --version; restic version; par2 --version | head -1
+
+      - name: Tests
+        run: python tests/run_all.py

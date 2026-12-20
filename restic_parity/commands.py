@@ -3,6 +3,7 @@ this module does the work and raises ParityError when it has to stop."""
 
 import os
 import shutil
+import subprocess
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -20,6 +21,7 @@ EXIT_REFUSED = 1        # sync: a file was already corrupt before parity existed
 EXIT_CORRUPT = 1        # verify: a protected file fails its hash
 EXIT_PENDING = 2        # verify: files without parity (run sync)
 EXIT_MISSING = 3        # verify: a protected file is gone (can't be repaired)
+EXIT_NEEDS_REPAIR = 65   # wrap: verify found damage, command not run (EX_DATAERR)
 EXIT_USAGE = 64
 EXIT_TOOL_FAILED = 70   # EX_SOFTWARE: par2 itself failed
 EXIT_LOCKED = 75
@@ -145,6 +147,15 @@ def _clean_leftovers(parity, known):
     return cleaned
 
 
+def _remove_empty_folders(root):
+    """Delete empty folders below root, deepest first, so par2/data/ab/
+    doesn't linger after prune removes the last set in it. root stays."""
+    folders = sorted((p for p in root.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True)
+    for folder in folders:
+        if not any(folder.iterdir()):
+            folder.rmdir()
+
+
 def _protect(parity, repo, manifest, relpath, redundancy):
     """Make and install the par2 set for one repo file. Returns a refusal
     reason, or None on success."""
@@ -218,6 +229,7 @@ def sync(parity_path):
             result.removed.append(relpath)
             parity.log("sync.log", f"removed parity for {relpath} (file no longer in repo)")
 
+        _remove_empty_folders(parity.par2_root)
         manifest.set_setting("last_sync", now_utc())
         parity.log("sync.log", f"sync: added {len(result.added)}, removed {len(result.removed)}, "
                                f"rebuilt {len(result.rebuilt)}, refused {len(result.refused)}, "
@@ -443,6 +455,85 @@ def repair(parity_path, apply=False):
         return result
     finally:
         manifest.close()
+
+
+def _command_repo(command, env):
+    """Which repo a restic command line targets: its -r/--repo option, or
+    else RESTIC_REPOSITORY. None if it can't be told (for example
+    --repository-file), in which case wrap refuses rather than guess."""
+    for i, arg in enumerate(command):
+        if arg in ("-r", "--repo"):
+            return command[i + 1] if i + 1 < len(command) else None
+        if arg.startswith("--repo="):
+            return arg.split("=", 1)[1]
+    return env.get("RESTIC_REPOSITORY")
+
+
+@dataclass
+class WrapResult:
+    verified: VerifyResult = None   # None with --skip-verify
+    command_code: int = 0
+    synced: SyncResult = None
+    sync_error: ParityError = None
+
+    def exit_code(self):
+        """The wrapped command's own failure first (it's what you asked
+        for), then sync's."""
+        if self.command_code != 0:
+            return self.command_code
+        if self.sync_error is not None:
+            return self.sync_error.exit_code
+        return EXIT_REFUSED if self.synced.refused else EXIT_OK
+
+
+def wrap(parity_path, command, skip_verify=False, after_verify=None):
+    """verify, then run a restic command, then sync: the safe order, every
+    time. restic reads its own password from the environment; this tool
+    never sees it.
+
+    after_verify: optional function called with verify's result as soon as
+    it exists, before restic runs, so the caller can show it in order (and
+    show it at all when wrap refuses)."""
+    parity, manifest, repo = open_parity(parity_path)
+    manifest.close()   # verify and sync open their own
+
+    if command and command[0] == "--":
+        command = command[1:]
+    if not command or Path(command[0]).name != "restic":
+        raise ParityError("wrap runs restic commands only: restic-parity wrap --parity P -- restic -r REPO ...")
+    target = _command_repo(command, os.environ)
+    if target is None:
+        raise ParityError("can't tell which repo the command uses: pass -r/--repo or set RESTIC_REPOSITORY")
+    if Path(target).resolve() != repo.path:
+        raise ParityError(f"the command targets {target}, but this parity folder protects {repo.path}")
+
+    result = WrapResult()
+    if skip_verify:
+        parity.log("wrap.log", f"wrap: verify skipped; running: {' '.join(command)}")
+    else:
+        result.verified = verify(parity_path)   # refuses a locked repo (75)
+        if after_verify is not None:
+            after_verify(result.verified)
+        if result.verified.exit_code() in (EXIT_CORRUPT, EXIT_MISSING):
+            parity.log("wrap.log", f"wrap: refused to run {' '.join(command)}: verify exit "
+                                   f"{result.verified.exit_code()}")
+            # Pruning a damaged repo can turn bad packs into lost data.
+            raise ParityError("verify found damage: run 'restic-parity repair' before this command",
+                              EXIT_NEEDS_REPAIR)
+
+    # restic's output goes straight to the terminal or log, as if run by hand.
+    result.command_code = subprocess.run(command).returncode
+    parity.log("wrap.log", f"wrap: {' '.join(command)} exited {result.command_code}")
+
+    # Sync even if restic failed: a half-done prune can still leave new
+    # files, and sync is safe to rerun.
+    try:
+        result.synced = sync(parity_path)
+    except ParityError as error:
+        result.sync_error = error
+    parity.log("wrap.log", f"wrap: sync {'failed: ' + str(result.sync_error) if result.sync_error else 'done'}, "
+                           f"exit {result.exit_code()}")
+    return result
 
 
 @dataclass

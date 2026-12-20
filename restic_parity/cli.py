@@ -39,6 +39,15 @@ def build_parser():
     p.add_argument("--apply", action="store_true",
                    help="swap verified fixes into the repo (damaged originals go to quarantine)")
 
+    p = sub.add_parser("wrap", help="verify, run a restic command, then sync (the safe order)",
+                       description="Example: restic-parity wrap --parity P -- restic -r REPO forget --prune")
+    p.add_argument("--parity", required=True)
+    p.add_argument("--skip-verify", action="store_true",
+                   help="don't verify first (faster for nightly backups; never use it for prune)")
+    # Not "command": that name already holds which subcommand was chosen.
+    p.add_argument("restic_command", nargs=argparse.REMAINDER, metavar="-- COMMAND",
+                   help="the restic command line, after --")
+
     p = sub.add_parser("status", help="show coverage and parity size")
     p.add_argument("--parity", required=True)
     return parser
@@ -52,6 +61,11 @@ def run_init(args):
 
 def run_sync(args):
     result = commands.sync(args.parity)
+    print_sync(result)
+    return commands.EXIT_REFUSED if result.refused else commands.EXIT_OK
+
+
+def print_sync(result):
     print(f"Added parity for {len(result.added)} file(s), removed {len(result.removed)}.")
     if result.rebuilt:
         print(f"Rebuilt missing parity for {len(result.rebuilt)} file(s).")
@@ -62,12 +76,15 @@ def run_sync(args):
     if result.refused:
         print("Run 'restic check --read-data' on the repo: refused files were damaged before parity existed.",
               file=sys.stderr)
-        return commands.EXIT_REFUSED
-    return commands.EXIT_OK
 
 
 def run_verify(args):
     result = commands.verify(args.parity)
+    print_verify(result, args.parity)
+    return result.exit_code()
+
+
+def print_verify(result, parity_path):
     # Problems go to stderr, so cron mail or a log shows them even when
     # stdout is discarded.
     for relpath in result.missing:
@@ -83,9 +100,8 @@ def run_verify(args):
     print(f"Checked {result.checked} file(s): {len(result.corrupt)} corrupt, {len(result.missing)} missing, "
           f"{len(result.unprotected) + len(result.pending)} without parity.")
     if result.corrupt:
-        print(f"Next: restic-parity repair --parity {args.parity}   (a dry run; add --apply to fix)",
+        print(f"Next: restic-parity repair --parity {parity_path}   (a dry run; add --apply to fix)",
               file=sys.stderr)
-    return result.exit_code()
 
 
 def run_repair(args):
@@ -109,6 +125,26 @@ def run_repair(args):
     return result.exit_code()
 
 
+def run_wrap(args):
+    def show_verify(verified):
+        print_verify(verified, args.parity)
+        print("restic-parity: step 2/3 restic")
+        sys.stdout.flush()   # before restic writes to the same terminal
+
+    print("restic-parity: step 1/3 verify" + (" (skipped)" if args.skip_verify else ""))
+    if args.skip_verify:
+        print("restic-parity: step 2/3 restic")
+    sys.stdout.flush()
+    result = commands.wrap(args.parity, args.restic_command, skip_verify=args.skip_verify, after_verify=show_verify)
+    print(f"restic-parity: restic exited {result.command_code}")
+    print("restic-parity: step 3/3 sync")
+    if result.sync_error is not None:
+        print(f"restic-parity: sync failed: {result.sync_error}", file=sys.stderr)
+    else:
+        print_sync(result.synced)
+    return result.exit_code()
+
+
 def run_status(args):
     s = commands.status(args.parity)
     print(f"Repo:        {s.repo_path}")
@@ -129,7 +165,7 @@ def run_status(args):
 def main(argv=None):
     args = build_parser().parse_args(argv)
     handlers = {"init": run_init, "sync": run_sync, "verify": run_verify, "repair": run_repair,
-                "status": run_status}
+                "wrap": run_wrap, "status": run_status}
     try:
         return handlers[args.command](args)
     except commands.ParityError as error:
